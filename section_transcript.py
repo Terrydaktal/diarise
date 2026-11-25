@@ -17,7 +17,7 @@ import json
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -98,6 +98,7 @@ def ffmpeg_tail_decodes_ok(path: str, *, seconds_from_end: float = 60.0, probe_l
     p = subprocess.run(
         [
             "ffmpeg",
+            "-nostdin",
             "-hide_banner",
             "-v",
             "error",

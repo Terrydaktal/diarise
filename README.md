@@ -60,6 +60,8 @@ Defaults:
 - Whisper VAD min silence: `--whisper-vad-min-silence-ms 1000`
 - Whisper VAD speech pad: `--whisper-vad-speech-pad-ms 400`
 - Whisper chunk length: `--whisper-chunk-length 30`
+- Source decode window: `--whisper-source-chunk-minutes 60`
+- Source decode overlap: `--whisper-source-chunk-overlap-seconds 30`
 - Sectioned transcript bins: `--section-minutes 30` (set `0` to disable)
 
 Use a different model (e.g. `small`):
@@ -133,7 +135,32 @@ It can be combined with `--prevad`:
 Notes:
 
 - Batched mode requires either Whisper VAD (`--whisper-vad-filter`, default) or `--prevad` (clip timestamps). If you disable VAD in batched mode, diarise will retry non-batched.
-- Batched mode decodes the full audio into memory (so very long recordings can be RAM-heavy).
+- `faster-whisper` normally decodes the full input and, in batched mode, materializes all feature tensors before yielding results. Diarise prevents duration-proportional RAM growth by feeding it bounded source windows.
+
+## Very Long Recordings
+
+Recordings longer than the source decode window are internally processed as
+overlapping one-hour windows. Segment timestamps are shifted back onto the
+original recording timeline, and midpoint ownership prevents overlap from
+duplicating segments. The original recording is not modified.
+
+Each completed source window is atomically checkpointed. If the process is
+interrupted, re-running the same command skips completed windows. Checkpoints
+are removed only after the final files are written successfully.
+
+```bash
+./diarise Recording.mp3 \
+  --whisper-source-chunk-minutes 60 \
+  --whisper-source-chunk-overlap-seconds 30
+```
+
+Set `--whisper-source-chunk-minutes 0` to restore faster-whisper's whole-file
+behavior. This is unsafe for very long inputs because 16 kHz decoded audio and
+batched feature tensors can consume tens of gigabytes. Source windows are an
+implementation detail; calendar-day exports should be derived from timestamped
+segments instead of cutting or stitching the source media at midnight.
+
+Directory mode keeps one Whisper model loaded and reuses it between recordings.
 
 ## Postprocess Section Files (`--postprocess-json`)
 

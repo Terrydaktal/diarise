@@ -30,6 +30,8 @@ Notes:
 from __future__ import annotations
 
 import argparse
+import gc
+import hashlib
 import json
 import math
 import os
@@ -43,7 +45,7 @@ import wave
 from datetime import datetime
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Dict, List, Tuple, Optional, Iterable
+from typing import Any, Dict, List, Tuple, Optional, Iterable, Callable, Mapping
 from datetime import timedelta
 
 import numpy as np
@@ -187,6 +189,39 @@ def ensure_parent_dir(path: str) -> None:
     d = os.path.dirname(os.path.abspath(path))
     if d and not os.path.isdir(d):
         os.makedirs(d, exist_ok=True)
+
+
+def _atomic_write_text(path: str, text: str) -> None:
+    """Replace a text file only after its complete contents reach disk."""
+    ensure_parent_dir(path)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+
+
+def _atomic_write_json(path: str, value: Any, *, indent: Optional[int] = None) -> None:
+    ensure_parent_dir(path)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, indent=indent, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
 
 def configure_hf_cache() -> None:
     """Use the user's shared model caches unless explicitly overridden."""
@@ -351,9 +386,7 @@ def write_sectioned_transcript(
             lines.append(text)
         lines.append("")
 
-    ensure_parent_dir(out_path)
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines).rstrip() + "\n")
+    _atomic_write_text(out_path, "\n".join(lines).rstrip() + "\n")
 
 def write_timestamped_transcript(
     *,
@@ -421,16 +454,15 @@ def write_timestamped_transcript(
             text = str(s.get("text", "")).strip()
             if not text:
                 continue
-            abs_s = anchor_dt + timedelta(seconds=start)
-            abs_e = anchor_dt + timedelta(seconds=end)
+            abs_s = start_dt + timedelta(seconds=start)
+            abs_e = start_dt + timedelta(seconds=end)
             lines.append(
-                f"[{start:8.2f}s -> {end:8.2f}s] {text}"
+                f"[{start:8.2f}s -> {end:8.2f}s] "
+                f"[{fmt_dt(abs_s)} -> {fmt_dt(abs_e)}] {text}"
             )
         lines.append("")
 
-    ensure_parent_dir(out_path)
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines).rstrip() + "\n")
+    _atomic_write_text(out_path, "\n".join(lines).rstrip() + "\n")
 
 def _choose_whisper_device(device: str) -> str:
     if device != "auto":
@@ -569,6 +601,205 @@ def _split_intervals_max_len(intervals: List[Interval], max_len_s: float) -> Lis
 def _clip_timestamps_dicts(intervals: List[Interval]) -> List[Dict[str, float]]:
     return [{"start": float(s), "end": float(e)} for s, e in intervals if e > s]
 
+
+@dataclass(frozen=True)
+class SourceAudioWindow:
+    index: int
+    total: int
+    core_start: float
+    core_end: float
+    extract_start: float
+    extract_end: float
+
+
+def _source_audio_windows(
+    total_s: float,
+    chunk_s: float,
+    overlap_s: float,
+) -> List[SourceAudioWindow]:
+    """Build bounded decode windows while assigning every timestamp to one core."""
+    if total_s <= 0:
+        return []
+    if chunk_s <= 0 or total_s <= chunk_s:
+        return [SourceAudioWindow(0, 1, 0.0, total_s, 0.0, total_s)]
+    if overlap_s < 0 or overlap_s >= (chunk_s / 2.0):
+        raise ValueError("source chunk overlap must be non-negative and less than half the chunk size")
+
+    count = int(math.ceil(total_s / chunk_s))
+    windows: List[SourceAudioWindow] = []
+    for index in range(count):
+        core_start = index * chunk_s
+        core_end = min(total_s, core_start + chunk_s)
+        windows.append(
+            SourceAudioWindow(
+                index=index,
+                total=count,
+                core_start=core_start,
+                core_end=core_end,
+                extract_start=max(0.0, core_start - overlap_s),
+                extract_end=min(total_s, core_end + overlap_s),
+            )
+        )
+    return windows
+
+
+def _clip_timestamps_for_window(
+    clip_timestamps: List[float],
+    window: SourceAudioWindow,
+) -> List[float]:
+    if len(clip_timestamps) % 2:
+        raise ValueError("clip_timestamps must contain start/end pairs")
+    local: List[float] = []
+    for index in range(0, len(clip_timestamps), 2):
+        start = max(float(clip_timestamps[index]), window.extract_start)
+        end = min(float(clip_timestamps[index + 1]), window.extract_end)
+        if end > start:
+            local.extend([start - window.extract_start, end - window.extract_start])
+    return local
+
+
+def _window_owns_segment(window: SourceAudioWindow, start: float, end: float) -> bool:
+    midpoint = (start + end) / 2.0
+    if midpoint < window.core_start:
+        return False
+    if window.index == window.total - 1:
+        return midpoint <= window.core_end
+    return midpoint < window.core_end
+
+
+def _extract_audio_window(input_path: str, out_path: str, window: SourceAudioWindow) -> None:
+    duration = window.extract_end - window.extract_start
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-y",
+        "-hide_banner",
+        "-v",
+        "error",
+        "-ss",
+        f"{window.extract_start:.6f}",
+        "-fflags",
+        "+discardcorrupt",
+        "-err_detect",
+        "ignore_err",
+        "-i",
+        input_path,
+        "-t",
+        f"{duration:.6f}",
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "flac",
+        "-compression_level",
+        "0",
+        out_path,
+    ]
+    run(cmd, capture=True)
+    try:
+        if os.path.getsize(out_path) <= 0:
+            raise OSError("ffmpeg produced an empty file")
+    except OSError as exc:
+        raise RuntimeError(f"failed to extract source window at {window.extract_start:.2f}s: {exc}") from exc
+
+
+def _checkpoint_run_directory(
+    *,
+    out_prefix: str,
+    identity: Mapping[str, Any],
+) -> Tuple[str, str, str]:
+    encoded = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    root = f"{out_prefix}.diarise-parts"
+    return root, os.path.join(root, digest[:24]), digest
+
+
+def _chunk_checkpoint_path(run_dir: str, window: SourceAudioWindow) -> str:
+    return os.path.join(run_dir, f"part-{window.index:06d}.json")
+
+
+def _load_chunk_checkpoint(
+    path: str,
+    *,
+    digest: str,
+    window: SourceAudioWindow,
+) -> Optional[Dict[str, Any]]:
+    try:
+        with open(path, "r", encoding="utf-8") as stream:
+            value = json.load(stream)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(value, dict) or value.get("identity") != digest:
+        return None
+    if value.get("window_index") != window.index:
+        return None
+    bounds = value.get("bounds")
+    expected = [window.core_start, window.core_end, window.extract_start, window.extract_end]
+    if not isinstance(bounds, list) or len(bounds) != len(expected):
+        return None
+    try:
+        if any(abs(float(actual) - wanted) > 0.001 for actual, wanted in zip(bounds, expected)):
+            return None
+    except (TypeError, ValueError):
+        return None
+    segments = value.get("segments")
+    if not isinstance(segments, list):
+        return None
+    return value
+
+
+def _write_chunk_checkpoint(
+    path: str,
+    *,
+    digest: str,
+    window: SourceAudioWindow,
+    segments: List[Dict[str, Any]],
+    language: Optional[str],
+    language_probability: Optional[float],
+) -> None:
+    _atomic_write_json(
+        path,
+        {
+            "version": 1,
+            "identity": digest,
+            "window_index": window.index,
+            "bounds": [
+                window.core_start,
+                window.core_end,
+                window.extract_start,
+                window.extract_end,
+            ],
+            "language": language,
+            "language_probability": language_probability,
+            "segments": segments,
+        },
+    )
+
+
+def _cleanup_chunk_checkpoints(root: str, run_dir: str) -> None:
+    try:
+        entries = list(os.scandir(run_dir))
+    except FileNotFoundError:
+        return
+    for entry in entries:
+        if entry.is_file(follow_symlinks=False) and re.fullmatch(
+            r"part-\d{6}\.json(?:\.tmp\.\d+)?",
+            entry.name,
+        ):
+            os.unlink(entry.path)
+    try:
+        os.rmdir(run_dir)
+    except OSError:
+        return
+    try:
+        os.rmdir(root)
+    except OSError:
+        pass
+
 def _build_stitch_chunks(keep_intervals: List[Interval]) -> tuple[List[Dict[str, float]], float]:
     """
     Given intervals in the ORIGINAL timeline that are stitched back-to-back into a new file,
@@ -655,6 +886,10 @@ def whisper_transcribe_to_files(
     section_minutes: int = 30,
     batched: bool = False,
     batch_size: int = 16,
+    source_chunk_minutes: float = 60.0,
+    source_chunk_overlap_s: float = 30.0,
+    checkpoint_callback: Optional[Callable[[float, int], None]] = None,
+    model_cache: Optional[Dict[Tuple[str, str, str], Any]] = None,
 ) -> None:
     configure_hf_cache()
 
@@ -699,8 +934,15 @@ def whisper_transcribe_to_files(
             print(f"[whisper] cpu compute_type override: {compute_type} -> {compute_type2}", file=sys.stderr)
             compute_type = compute_type2
     print(f"[whisper] model={model_name} device={dev} compute_type={compute_type}", file=sys.stderr)
+    model_key = (model_name, dev, compute_type)
     try:
-        model = WhisperModel(model_name, device=dev, compute_type=compute_type)
+        model = model_cache.get(model_key) if model_cache is not None else None
+        if model is None:
+            model = WhisperModel(model_name, device=dev, compute_type=compute_type)
+            if model_cache is not None:
+                model_cache[model_key] = model
+        else:
+            print("[whisper] reusing loaded model", file=sys.stderr)
     except Exception as e:
         if dev == "cuda":
             die(
@@ -745,22 +987,50 @@ def whisper_transcribe_to_files(
             or ("cuda runtime" in s)
         )
 
-    def do_transcribe() -> Tuple[Iterable[Any], Any]:
-        if batched:
+    source_chunk_s = float(source_chunk_minutes) * 60.0
+    if source_chunk_minutes < 0:
+        die("--whisper-source-chunk-minutes must be >= 0")
+    if source_chunk_overlap_s < 0:
+        die("--whisper-source-chunk-overlap-seconds must be >= 0")
+    try:
+        source_windows = _source_audio_windows(total_s, source_chunk_s, source_chunk_overlap_s)
+    except ValueError as exc:
+        die(str(exc))
+    source_chunking = len(source_windows) > 1
+    if not source_chunking and source_chunk_minutes == 0 and total_s >= (12 * 3600):
+        print(
+            "[warn] bounded source chunking is disabled for a very long recording; "
+            "faster-whisper will decode the entire file into RAM",
+            file=sys.stderr,
+        )
+
+    def do_transcribe(
+        transcribe_input: str,
+        transcribe_clips: List[float] | str,
+        transcribe_vad_filter: bool,
+        *,
+        use_batched: bool,
+    ) -> Tuple[Iterable[Any], Any]:
+        if use_batched:
             from faster_whisper.transcribe import BatchedInferencePipeline
 
             pipe = BatchedInferencePipeline(model)
             clip_dicts = None
-            vf = vad_filter
-            if isinstance(clip_timestamps, list):
+            vf = transcribe_vad_filter
+            if isinstance(transcribe_clips, list):
                 # Batched pipeline expects clip_timestamps as [{"start":s,"end":e}, ...] in seconds.
-                ivs = [(float(clip_timestamps[i]), float(clip_timestamps[i + 1])) for i in range(0, len(clip_timestamps), 2)]
+                if len(transcribe_clips) % 2:
+                    raise ValueError("clip_timestamps must contain start/end pairs")
+                ivs = [
+                    (float(transcribe_clips[i]), float(transcribe_clips[i + 1]))
+                    for i in range(0, len(transcribe_clips), 2)
+                ]
                 # Batched pipeline will truncate segments > chunk_length. Split to be safe.
                 ivs = _split_intervals_max_len(ivs, float(max_chunk_len))
                 clip_dicts = _clip_timestamps_dicts(ivs)
                 vf = False  # ignored when clip_timestamps is set, but keep explicit.
             return pipe.transcribe(
-                input_path,
+                transcribe_input,
                 language=language,
                 task=task,
                 beam_size=beam_size,
@@ -778,14 +1048,19 @@ def whisper_transcribe_to_files(
                 hallucination_silence_threshold=hallucination_silence_threshold,
             )
 
-        ct2: List[float] | str = clip_timestamps
-        if isinstance(clip_timestamps, list):
-            ivs = [(float(clip_timestamps[i]), float(clip_timestamps[i + 1])) for i in range(0, len(clip_timestamps), 2)]
+        ct2: List[float] | str = transcribe_clips
+        if isinstance(transcribe_clips, list):
+            if len(transcribe_clips) % 2:
+                raise ValueError("clip_timestamps must contain start/end pairs")
+            ivs = [
+                (float(transcribe_clips[i]), float(transcribe_clips[i + 1]))
+                for i in range(0, len(transcribe_clips), 2)
+            ]
             ivs = _split_intervals_max_len(ivs, float(max_chunk_len))
             ct2 = _intervals_to_clip_timestamps(ivs)
 
         return model.transcribe(
-            input_path,
+            transcribe_input,
             language=language,
             task=task,
             beam_size=beam_size,
@@ -794,141 +1069,257 @@ def whisper_transcribe_to_files(
             compression_ratio_threshold=compression_ratio_threshold,
             log_prob_threshold=log_prob_threshold,
             no_speech_threshold=no_speech_threshold,
-            vad_filter=vad_filter,
-            vad_parameters=vad_parameters if vad_filter else None,
+            vad_filter=transcribe_vad_filter,
+            vad_parameters=vad_parameters if transcribe_vad_filter else None,
             clip_timestamps=ct2,
             chunk_length=max_chunk_len,
             hallucination_silence_threshold=hallucination_silence_threshold,
         )
 
     t0 = time.time()
-    segments = None
-    info = None
-    while True:
-        try:
-            segments, info = do_transcribe()
-            break
-        except RuntimeError as e:
-            # Some CUDA setups can initialize but fail when the first GEMM runs (e.g. cuBLAS errors).
-            if dev == "cuda":
-                if batched and _is_cuda_oom(e):
-                    die(
-                        "CUDA out of memory in --batched mode. Re-run with a smaller --batch-size "
-                        "(e.g. 8 for medium) and/or smaller --whisper-beam-size."
-                    )
-                die(
-                    "CUDA runtime failed during transcription. Not falling back to CPU.\n"
-                    f"Error: {e}\n"
-                    "\n"
-                    "If this mentions libcublas.so.12, install cuBLAS into the venv:\n"
-                    "  ./.venv/bin/python -m pip install -U nvidia-cublas-cu12\n"
-                    "\n"
-                    "If this is an out-of-memory error, lower one or more of:\n"
-                    "  - --batch-size (for --batched)\n"
-                    "  - --whisper-beam-size\n"
-                    "  - --whisper-model (e.g. base/small instead of medium)\n"
-                    "\n"
-                    "If you want CPU explicitly, re-run with: --whisper-device cpu\n"
-                )
-
-            # BatchedInferencePipeline requires either vad_filter=True or clip_timestamps for long audio.
-            # If the user disabled VAD in batched mode, retry using the non-batched pipeline.
-            if batched and "No clip timestamps found" in str(e):
-                print(f"[whisper] batched mode requires VAD; retrying non-batched (vad_filter={vad_filter})", file=sys.stderr)
-                segments, info = model.transcribe(
-                    input_path,
-                    language=language,
-                    task=task,
-                    beam_size=beam_size,
-                    initial_prompt=initial_prompt2,
-                    hotwords=hotwords2,
-                    vad_filter=vad_filter,
-                    vad_parameters=vad_parameters if vad_filter else None,
-                    clip_timestamps=clip_timestamps,
-                )
-                break
-            raise
-        except AssertionError as e:
-            # BatchedInferencePipeline can assert on some corrupt inputs (e.g. container duration > decodable audio).
-            # Fall back to the non-batched pipeline so the run still completes.
-            if batched:
-                print(f"[whisper] batched pipeline failed ({e}); retrying non-batched", file=sys.stderr)
-                segments, info = model.transcribe(
-                    input_path,
-                    language=language,
-                    task=task,
-                    beam_size=beam_size,
-                    initial_prompt=initial_prompt2,
-                    hotwords=hotwords2,
-                    vad_filter=vad_filter,
-                    vad_parameters=vad_parameters if vad_filter else None,
-                    clip_timestamps=clip_timestamps,
-                )
-                break
-            raise
-
     segs_out: List[Dict[str, Any]] = []
-    texts: List[str] = []
     next_log_at = log_every_s if log_every_s > 0 else float("inf")
-    try:
-        assert segments is not None
-        for s in segments:
-            end_t = float(s.end)
-            if end_t >= next_log_at:
-                if total_s > 0:
-                    pct = max(0.0, min(100.0, (end_t / total_s) * 100.0))
-                    print(f"[whisper] {end_t/3600:.2f}h / {total_s/3600:.2f}h ({pct:.1f}%)", file=sys.stderr, flush=True)
-                else:
-                    print(f"[whisper] {end_t/3600:.2f}h", file=sys.stderr, flush=True)
-                next_log_at += log_every_s
+    info = None
+    detected_language = language
+    detected_language_probability: Optional[float] = 1.0 if language else None
 
-            segs_out.append({"start": float(s.start), "end": float(s.end), "text": s.text})
-            txt = (s.text or "").strip()
-            if txt:
-                texts.append(txt)
-    except RuntimeError as e:
-        # BatchedInferencePipeline can fail lazily while iterating the generator. If CUDA dies mid-run,
-        # retry from scratch on CPU rather than dumping a stack trace.
-        if dev == "cuda":
-            if batched and _is_cuda_oom(e):
-                die(
-                    "CUDA out of memory during batched transcription. Re-run with a smaller --batch-size "
-                    "(e.g. 8 for medium) and/or smaller --whisper-beam-size."
-                )
-            if _is_cuda_runtime_issue(e):
-                print(f"[whisper] CUDA runtime failed while iterating segments ({e}); retrying on CPU", file=sys.stderr)
-                dev = "cpu"
-                compute_type = _whisper_cpu_compute_type(compute_type)
-                model = WhisperModel(model_name, device=dev, compute_type=compute_type)
-                # Restart from scratch.
-                segs_out = []
-                texts = []
-                next_log_at = log_every_s if log_every_s > 0 else float('inf')
-                segments, info = do_transcribe()
-                for s in segments:
-                    end_t = float(s.end)
-                    if end_t >= next_log_at:
-                        if total_s > 0:
-                            pct = max(0.0, min(100.0, (end_t / total_s) * 100.0))
-                            print(f"[whisper] {end_t/3600:.2f}h / {total_s/3600:.2f}h ({pct:.1f}%)", file=sys.stderr, flush=True)
-                        else:
-                            print(f"[whisper] {end_t/3600:.2f}h", file=sys.stderr, flush=True)
-                        next_log_at += log_every_s
-                    segs_out.append({"start": float(s.start), "end": float(s.end), "text": s.text})
-                    txt = (s.text or "").strip()
-                    if txt:
-                        texts.append(txt)
-                # Continue writing outputs.
-            else:
-                raise
+    def emit_progress(end_t: float) -> None:
+        nonlocal next_log_at
+        if end_t < next_log_at:
+            return
+        if total_s > 0:
+            pct = max(0.0, min(100.0, (end_t / total_s) * 100.0))
+            print(
+                f"[whisper] {end_t/3600:.2f}h / {total_s/3600:.2f}h ({pct:.1f}%)",
+                file=sys.stderr,
+                flush=True,
+            )
         else:
-            raise
+            print(f"[whisper] {end_t/3600:.2f}h", file=sys.stderr, flush=True)
+        while next_log_at <= end_t:
+            next_log_at += log_every_s
 
-    ensure_parent_dir(out_txt)
-    with open(out_txt, "w", encoding="utf-8") as f:
-        f.write("\n".join(texts) + "\n")
+    def transcribe_unit(
+        transcribe_input: str,
+        transcribe_clips: List[float] | str,
+        transcribe_vad_filter: bool,
+        *,
+        offset_s: float,
+        owner_window: Optional[SourceAudioWindow],
+    ) -> Tuple[List[Dict[str, Any]], Any]:
+        use_batched = bool(batched)
+        while True:
+            unit_segments: List[Dict[str, Any]] = []
+            try:
+                segment_iter, unit_info = do_transcribe(
+                    transcribe_input,
+                    transcribe_clips,
+                    transcribe_vad_filter,
+                    use_batched=use_batched,
+                )
+                for segment in segment_iter:
+                    global_start = offset_s + float(segment.start)
+                    global_end = offset_s + float(segment.end)
+                    if total_s > 0:
+                        global_start = max(0.0, min(total_s, global_start))
+                        global_end = max(0.0, min(total_s, global_end))
+                    if global_end <= global_start:
+                        continue
+                    if owner_window and not _window_owns_segment(owner_window, global_start, global_end):
+                        continue
+                    unit_segments.append(
+                        {"start": global_start, "end": global_end, "text": segment.text}
+                    )
+                    emit_progress(global_end)
+                return unit_segments, unit_info
+            except AssertionError as exc:
+                if use_batched:
+                    print(
+                        f"[whisper] batched pipeline failed ({exc}); retrying this source window non-batched",
+                        file=sys.stderr,
+                    )
+                    use_batched = False
+                    continue
+                raise
+            except RuntimeError as exc:
+                if dev == "cuda":
+                    if use_batched and _is_cuda_oom(exc):
+                        die(
+                            "CUDA out of memory in --batched mode. Re-run with a smaller --batch-size "
+                            "and/or smaller --whisper-beam-size."
+                        )
+                    if _is_cuda_runtime_issue(exc) or _is_cuda_oom(exc):
+                        die(
+                            "CUDA runtime failed during transcription. Not falling back to CPU.\n"
+                            f"Error: {exc}\n"
+                            "Lower --batch-size or --whisper-beam-size for GPU memory errors, "
+                            "or explicitly pass --whisper-device cpu."
+                        )
+                if use_batched and "No clip timestamps found" in str(exc):
+                    print(
+                        "[whisper] batched mode requires VAD; retrying this source window non-batched",
+                        file=sys.stderr,
+                    )
+                    use_batched = False
+                    continue
+                raise
 
-    ensure_parent_dir(out_json)
+    checkpoint_root: Optional[str] = None
+    checkpoint_run_dir: Optional[str] = None
+    checkpoint_digest: Optional[str] = None
+    if source_chunking:
+        source_stat = os.stat(anchor_file)
+        if isinstance(clip_timestamps, list):
+            clip_json = json.dumps(clip_timestamps, separators=(",", ":"))
+            clip_identity = hashlib.sha256(clip_json.encode("utf-8")).hexdigest()
+        else:
+            clip_identity = str(clip_timestamps)
+        checkpoint_identity = {
+            "version": 1,
+            "input": os.path.abspath(reported_input),
+            "source_mtime_ns": int(source_stat.st_mtime_ns),
+            "source_size_bytes": int(source_stat.st_size),
+            "model": model_name,
+            "device": device,
+            "compute_type": compute_type,
+            "language": language,
+            "task": task,
+            "beam_size": beam_size,
+            "initial_prompt": initial_prompt2,
+            "hotwords": hotwords2,
+            "vad_filter": vad_filter,
+            "vad_threshold": vad_threshold,
+            "vad_min_silence_ms": vad_min_silence_ms,
+            "vad_speech_pad_ms": vad_speech_pad_ms,
+            "chunk_length_s": max_chunk_len,
+            "log_prob_threshold": log_prob_threshold,
+            "no_speech_threshold": no_speech_threshold,
+            "compression_ratio_threshold": compression_ratio_threshold,
+            "hallucination_silence_threshold": hallucination_silence_threshold,
+            "clip_identity": clip_identity,
+            "batched": batched,
+            "batch_size": batch_size,
+            "source_chunk_s": source_chunk_s,
+            "source_chunk_overlap_s": source_chunk_overlap_s,
+        }
+        checkpoint_root, checkpoint_run_dir, checkpoint_digest = _checkpoint_run_directory(
+            out_prefix=out_prefix,
+            identity=checkpoint_identity,
+        )
+        os.makedirs(checkpoint_run_dir, exist_ok=True)
+        print(
+            f"[whisper] bounded source decoding: {len(source_windows)} windows, "
+            f"{source_chunk_minutes:g} min each, {source_chunk_overlap_s:g}s overlap",
+            file=sys.stderr,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="diarise_whisper_window_") as chunk_dir:
+            for window in source_windows:
+                assert checkpoint_run_dir is not None and checkpoint_digest is not None
+                part_path = _chunk_checkpoint_path(checkpoint_run_dir, window)
+                saved = _load_chunk_checkpoint(
+                    part_path,
+                    digest=checkpoint_digest,
+                    window=window,
+                )
+                if saved is not None:
+                    saved_segments = [s for s in saved["segments"] if isinstance(s, dict)]
+                    segs_out.extend(saved_segments)
+                    if detected_language is None and isinstance(saved.get("language"), str):
+                        detected_language = saved["language"]
+                    if detected_language_probability is None:
+                        try:
+                            detected_language_probability = float(saved["language_probability"])
+                        except (TypeError, ValueError):
+                            pass
+                    print(
+                        f"[whisper] resume source window {window.index + 1}/{window.total} "
+                        f"({window.core_start/3600:.2f}h-{window.core_end/3600:.2f}h)",
+                        file=sys.stderr,
+                    )
+                    emit_progress(window.core_end)
+                    if checkpoint_callback:
+                        checkpoint_callback(window.core_end, len(segs_out))
+                    continue
+
+                print(
+                    f"[whisper] source window {window.index + 1}/{window.total} "
+                    f"({window.core_start/3600:.2f}h-{window.core_end/3600:.2f}h)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if isinstance(clip_timestamps, list):
+                    local_clips: List[float] | str = _clip_timestamps_for_window(
+                        clip_timestamps,
+                        window,
+                    )
+                    local_vad_filter = False
+                else:
+                    local_clips = clip_timestamps
+                    local_vad_filter = vad_filter
+
+                if isinstance(local_clips, list) and not local_clips:
+                    window_segments: List[Dict[str, Any]] = []
+                    window_info = None
+                else:
+                    chunk_path = os.path.join(chunk_dir, "window.flac")
+                    _extract_audio_window(input_path, chunk_path, window)
+                    window_segments, window_info = transcribe_unit(
+                        chunk_path,
+                        local_clips,
+                        local_vad_filter,
+                        offset_s=window.extract_start,
+                        owner_window=window,
+                    )
+                    try:
+                        os.unlink(chunk_path)
+                    except FileNotFoundError:
+                        pass
+
+                if window_info is not None:
+                    info = window_info
+                    detected_language = getattr(window_info, "language", detected_language)
+                    detected_language_probability = getattr(
+                        window_info,
+                        "language_probability",
+                        detected_language_probability,
+                    )
+                _write_chunk_checkpoint(
+                    part_path,
+                    digest=checkpoint_digest,
+                    window=window,
+                    segments=window_segments,
+                    language=detected_language,
+                    language_probability=detected_language_probability,
+                )
+                segs_out.extend(window_segments)
+                emit_progress(window.core_end)
+                if checkpoint_callback:
+                    checkpoint_callback(window.core_end, len(segs_out))
+                gc.collect()
+    else:
+        segs_out, info = transcribe_unit(
+            input_path,
+            clip_timestamps,
+            vad_filter,
+            offset_s=0.0,
+            owner_window=None,
+        )
+        if info is not None:
+            detected_language = getattr(info, "language", detected_language)
+            detected_language_probability = getattr(
+                info,
+                "language_probability",
+                detected_language_probability,
+            )
+        if checkpoint_callback:
+            progress_s = float(segs_out[-1]["end"]) if segs_out else total_s
+            checkpoint_callback(progress_s, len(segs_out))
+
+    segs_out.sort(key=lambda segment: (float(segment["start"]), float(segment["end"])))
+    texts = [str(segment.get("text", "")).strip() for segment in segs_out]
+    texts = [text for text in texts if text]
+
     anchor_dt, anchor_src = get_file_anchor_time(anchor_file)
     anchor_tail_ok, anchor_tail_note = ffmpeg_tail_decodes_ok(anchor_file)
     anchor_duration_s = ffprobe_duration_seconds(anchor_file)
@@ -947,11 +1338,17 @@ def whisper_transcribe_to_files(
         "hotwords": hotwords2,
         "device": dev,
         "compute_type": compute_type,
-        "language": getattr(info, "language", None),
-        "language_probability": getattr(info, "language_probability", None),
-        "duration": getattr(info, "duration", None),
+        "language": detected_language,
+        "language_probability": detected_language_probability,
+        "duration": float(total_s) if total_s > 0 else getattr(info, "duration", None),
         "batched": bool(batched),
         "batch_size": int(batch_size) if batched else None,
+        "source_chunking": {
+            "enabled": bool(source_chunking),
+            "chunk_minutes": float(source_chunk_minutes),
+            "overlap_seconds": float(source_chunk_overlap_s),
+            "window_count": len(source_windows),
+        },
         "vad_filter": bool(vad_filter),
         "clip_timestamps": clip_timestamps if isinstance(clip_timestamps, list) else None,
         "vad_keep": vad_keep if vad_keep is not None else None,
@@ -960,8 +1357,9 @@ def whisper_transcribe_to_files(
     }
     if extra_payload:
         payload.update(extra_payload)
-    with open(out_json, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
+
+    _atomic_write_text(out_txt, "\n".join(texts) + "\n")
+    _atomic_write_json(out_json, payload, indent=2)
 
     if section_minutes > 0:
         try:
@@ -982,13 +1380,16 @@ def whisper_transcribe_to_files(
             )
             print(f"[whisper] wrote {out_timestamped}", file=sys.stderr)
         except Exception as e:
-            print(f"[warn] failed to write sectioned/timestamped transcript: {e}", file=sys.stderr)
+            raise RuntimeError(f"failed to write sectioned/timestamped transcript: {e}") from e
+
+    if checkpoint_root and checkpoint_run_dir:
+        _cleanup_chunk_checkpoints(checkpoint_root, checkpoint_run_dir)
 
     dt = time.time() - t0
+    destinations = [out_txt, out_json]
     if section_minutes > 0:
-        print(f"[done] wrote {out_txt}, {out_json}, {out_sectioned}, {out_timestamped} in {dt/60:.1f} min", file=sys.stderr)
-    else:
-        print(f"[done] wrote {out_txt} and {out_json} in {dt/60:.1f} min", file=sys.stderr)
+        destinations.extend([out_sectioned, out_timestamped])
+    print(f"[done] wrote {', '.join(destinations)} in {dt/60:.1f} min", file=sys.stderr)
 
 
 # -----------------------------
@@ -1067,7 +1468,7 @@ def detect_dead_air_intervals(input_path: str, dur_s: float, cfg: PrepassConfig)
     win_bytes = win_samples * bytes_per_sample
 
     ff_cmd = [
-        "ffmpeg", "-v", "error",
+        "ffmpeg", "-nostdin", "-v", "error",
         "-i", input_path,
         "-af", f"highpass=f={cfg.highpass_hz:g}",
         "-ac", "1", "-ar", str(cfg.sr),
@@ -1224,7 +1625,7 @@ def ffmpeg_render_keep_intervals(
         # Use -progress so long renders show activity and don't look hung.
         total_out_s = sum((e - s) for s, e in keep)
         cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-nostats",
+            "ffmpeg", "-nostdin", "-y", "-hide_banner", "-nostats",
             "-v", "error",
             "-progress", "pipe:2",
             "-i", input_path,
@@ -1295,7 +1696,7 @@ def silero_vad_speech_segments_streaming_ffmpeg(input_path: str, dur_s: float, c
     # Stream-decode to PCM. Don't pipe stderr without draining it.
     ffmpeg_stderr = tempfile.NamedTemporaryFile(prefix="ffmpeg_vad_", suffix=".log", delete=False)
     ff_cmd = [
-        "ffmpeg", "-v", "error",
+        "ffmpeg", "-nostdin", "-v", "error",
         "-i", input_path,
         "-ac", "1", "-ar", str(cfg.sr),
         "-f", "s16le", "-"
@@ -1429,7 +1830,7 @@ def webrtc_vad_speech_segments_streaming_ffmpeg(
     ffmpeg_stderr = tempfile.NamedTemporaryFile(prefix="ffmpeg_webrtc_", suffix=".log", delete=False)
     if concat_list:
         ff_cmd = [
-            "ffmpeg", "-v", "error",
+            "ffmpeg", "-nostdin", "-v", "error",
             "-safe", "0",
             "-f", "concat",
             "-i", concat_list,
@@ -1439,7 +1840,7 @@ def webrtc_vad_speech_segments_streaming_ffmpeg(
         ]
     else:
         ff_cmd = [
-            "ffmpeg", "-v", "error",
+            "ffmpeg", "-nostdin", "-v", "error",
             "-i", input_path,
             "-vn",
             "-ac", "1", "-ar", str(cfg.sr),
@@ -1759,6 +2160,12 @@ def main() -> None:
                     help="Padding added around speech segments in Whisper VAD (default: 400ms). Increase to reduce boundary word drops.")
     ap.add_argument("--whisper-chunk-length", type=int, default=30,
                     help="Whisper decode chunk length in seconds (1..30) (default: 30)")
+    ap.add_argument("--whisper-source-chunk-minutes", type=float, default=60.0,
+                    help="Bound host RAM by decoding long source files in windows of this many minutes "
+                         "(default: 60; 0 disables)")
+    ap.add_argument("--whisper-source-chunk-overlap-seconds", type=float, default=30.0,
+                    help="Context overlap between source windows; midpoint ownership removes duplicates "
+                         "(default: 30)")
     ap.add_argument("--whisper-log-prob-threshold", type=float, default=-1.0,
                     help="Drop/avoid low-confidence segments below this avg log prob (default: -1.0). Higher (e.g. -0.7) is stricter.")
     ap.add_argument("--whisper-no-speech-threshold", type=float, default=0.6,
@@ -1856,13 +2263,14 @@ def main() -> None:
         min_silence_ms=args.webrtc_min_silence_ms,
     )
 
-    def run_transcription_for_input(single_input_path: str, out_prefix_override: Optional[str] = None) -> None:
-        dur_s = ffprobe_duration_seconds(single_input_path)
-        print(f"[info] input duration: {dur_s/3600:.2f} hours", file=sys.stderr)
+    whisper_model_cache: Dict[Tuple[str, str, str], Any] = {}
 
+    def run_transcription_for_input(single_input_path: str, out_prefix_override: Optional[str] = None) -> None:
         base = os.path.splitext(os.path.basename(single_input_path))[0]
         whisper_model = _resolve_whisper_model_name(args.whisper_model)
         out_prefix_local = out_prefix_override or args.out_prefix or f"{base}_whisper_{_safe_slug(whisper_model)}"
+        dur_s = ffprobe_duration_seconds(single_input_path)
+        print(f"[info] input duration: {dur_s/3600:.2f} hours", file=sys.stderr)
 
         vad_keep: Optional[List[Interval]] = None
         clip_timestamps: List[float] | str = "0"
@@ -1883,7 +2291,7 @@ def main() -> None:
             bandpass_out = os.path.join(bandpass_dir, "bandpass_100_7000_16k_mono.flac")
             print("[bandpass] rendering 100-7000 Hz bandpassed audio for Whisper", file=sys.stderr)
             ff_cmd = [
-                "ffmpeg", "-y", "-hide_banner", "-nostats",
+                "ffmpeg", "-nostdin", "-y", "-hide_banner", "-nostats",
                 "-v", "error",
                 "-progress", "pipe:2",
                 # try to continue through minor container corruption where possible
@@ -1990,6 +2398,9 @@ def main() -> None:
             section_minutes=int(args.section_minutes),
             batched=bool(args.batched),
             batch_size=int(args.batch_size),
+            source_chunk_minutes=float(args.whisper_source_chunk_minutes),
+            source_chunk_overlap_s=float(args.whisper_source_chunk_overlap_seconds),
+            model_cache=whisper_model_cache,
         )
 
     # Directory batch transcription mode with resume/skip.
@@ -2193,7 +2604,7 @@ def main() -> None:
         prepass_vad = os.path.join(workdir, "prepass_vad_16k_mono.wav")
         prepass_out_s = sum((e - s) for s, e in keep_pre)
         cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-nostats",
+            "ffmpeg", "-nostdin", "-y", "-hide_banner", "-nostats",
             "-v", "error",
             "-progress", "pipe:2",
             "-i", prepass_full,
@@ -2204,7 +2615,7 @@ def main() -> None:
         run_ffmpeg_with_progress(cmd, label="wav", total_out_s=prepass_out_s)
 
         # 3) Silero VAD keep intervals on prepass audio
-        print(f"[vad] running Silero VAD (streaming) on prepass audio", file=sys.stderr)
+        print("[vad] running Silero VAD (streaming) on prepass audio", file=sys.stderr)
         vad_keep = silero_vad_speech_segments_streaming(prepass_vad, vad_cfg)
         report["vad_keep"] = vad_keep
 

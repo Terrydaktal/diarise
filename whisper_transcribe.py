@@ -55,29 +55,6 @@ def _resolve_whisper_model_name(name: str) -> str:
     }
     return aliases.get(key, raw)
 
-def ffprobe_duration_seconds(path: str) -> float:
-    try:
-        cp = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                path,
-            ],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-    except (OSError, subprocess.CalledProcessError) as e:
-        raise RuntimeError(f"ffprobe failed: {e}") from e
-    s = (cp.stdout or "").strip()
-    return float(s) if s else 0.0
-
 def _parse_stat_time(s: str) -> datetime:
     # Example: "2026-02-06 21:52:36.389693649 +0000"
     s = s.strip()
@@ -151,6 +128,7 @@ def ffmpeg_tail_decodes_ok(path: str, *, seconds_from_end: float = 60.0, probe_l
     p = subprocess.run(
         [
             "ffmpeg",
+            "-nostdin",
             "-hide_banner",
             "-v",
             "error",
@@ -340,10 +318,11 @@ def write_timestamped_transcript(
             text = str(s.get("text", "")).strip()
             if not text:
                 continue
-            abs_s = anchor_dt + timedelta(seconds=start)
-            abs_e = anchor_dt + timedelta(seconds=end)
+            abs_s = start_dt + timedelta(seconds=start)
+            abs_e = start_dt + timedelta(seconds=end)
             lines.append(
-                f"[{start:8.2f}s -> {end:8.2f}s] {text}"
+                f"[{start:8.2f}s -> {end:8.2f}s] "
+                f"[{fmt_dt(abs_s)} -> {fmt_dt(abs_e)}] {text}"
             )
         lines.append("")
 
@@ -442,7 +421,7 @@ def webrtc_vad_clip_timestamps(
     # On corrupted/dirty inputs ffmpeg can spam stderr and block if we don't drain it.
     ffmpeg_stderr_f = None
     ff_cmd = [
-        "ffmpeg", "-v", "error",
+        "ffmpeg", "-nostdin", "-v", "error",
         "-i", input_path,
         "-ac", "1", "-ar", str(sr),
         "-f", "s16le", "-"
