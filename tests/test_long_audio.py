@@ -50,6 +50,7 @@ class CheckpointTests(unittest.TestCase):
             identity = {"input": "/recording.mp3", "model": "large-v3"}
             root, run_dir, digest = diarise._checkpoint_run_directory(
                 out_prefix=prefix,
+                database_path=None,
                 identity=identity,
             )
             window = diarise._source_audio_windows(7_200.0, 3_600.0, 15.0)[0]

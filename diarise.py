@@ -710,11 +710,12 @@ def _extract_audio_window(input_path: str, out_path: str, window: SourceAudioWin
 def _checkpoint_run_directory(
     *,
     out_prefix: str,
+    database_path: Optional[str],
     identity: Mapping[str, Any],
 ) -> Tuple[str, str, str]:
     encoded = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-    root = f"{out_prefix}.diarise-parts"
+    root = f"{database_path}.diarise-parts" if database_path else f"{out_prefix}.diarise-parts"
     return root, os.path.join(root, digest[:24]), digest
 
 
@@ -888,9 +889,12 @@ def whisper_transcribe_to_files(
     batch_size: int = 16,
     source_chunk_minutes: float = 60.0,
     source_chunk_overlap_s: float = 30.0,
+    database_path: Optional[str] = None,
+    database_options: Optional[Mapping[str, Any]] = None,
+    emit_files: bool = True,
     checkpoint_callback: Optional[Callable[[float, int], None]] = None,
     model_cache: Optional[Dict[Tuple[str, str, str], Any]] = None,
-) -> None:
+) -> Optional[str]:
     configure_hf_cache()
 
     try:
@@ -1201,9 +1205,11 @@ def whisper_transcribe_to_files(
             "batch_size": batch_size,
             "source_chunk_s": source_chunk_s,
             "source_chunk_overlap_s": source_chunk_overlap_s,
+            "database_options": dict(database_options or {}),
         }
         checkpoint_root, checkpoint_run_dir, checkpoint_digest = _checkpoint_run_directory(
             out_prefix=out_prefix,
+            database_path=database_path,
             identity=checkpoint_identity,
         )
         os.makedirs(checkpoint_run_dir, exist_ok=True)
@@ -1358,10 +1364,11 @@ def whisper_transcribe_to_files(
     if extra_payload:
         payload.update(extra_payload)
 
-    _atomic_write_text(out_txt, "\n".join(texts) + "\n")
-    _atomic_write_json(out_json, payload, indent=2)
+    if emit_files:
+        _atomic_write_text(out_txt, "\n".join(texts) + "\n")
+        _atomic_write_json(out_json, payload, indent=2)
 
-    if section_minutes > 0:
+    if emit_files and section_minutes > 0:
         try:
             write_sectioned_transcript(
                 out_path=out_sectioned,
@@ -1382,14 +1389,35 @@ def whisper_transcribe_to_files(
         except Exception as e:
             raise RuntimeError(f"failed to write sectioned/timestamped transcript: {e}") from e
 
+    stored_filename: Optional[str] = None
+    if database_path:
+        import transcript_db
+
+        conn = transcript_db.connect(database_path)
+        try:
+            stored_filename = transcript_db.store_transcript(
+                conn,
+                payload,
+                source_path=anchor_file,
+                options=database_options or {},
+            )
+        finally:
+            transcript_db.close(conn)
+
     if checkpoint_root and checkpoint_run_dir:
         _cleanup_chunk_checkpoints(checkpoint_root, checkpoint_run_dir)
 
     dt = time.time() - t0
-    destinations = [out_txt, out_json]
-    if section_minutes > 0:
-        destinations.extend([out_sectioned, out_timestamped])
-    print(f"[done] wrote {', '.join(destinations)} in {dt/60:.1f} min", file=sys.stderr)
+    destinations: List[str] = []
+    if emit_files:
+        destinations.extend([out_txt, out_json])
+        if section_minutes > 0:
+            destinations.extend([out_sectioned, out_timestamped])
+    if stored_filename:
+        destinations.append(f"{database_path}::{stored_filename}")
+    if destinations:
+        print(f"[done] wrote {', '.join(destinations)} in {dt/60:.1f} min", file=sys.stderr)
+    return stored_filename
 
 
 # -----------------------------
@@ -2129,6 +2157,11 @@ def main() -> None:
     ap.add_argument("--report-json", default=None, help="Write a JSON report (intervals, settings) to this path")
 
     # Whisper transcription (end-to-end in this script; default mode when OUTPUT is omitted)
+    ap.add_argument("--database", default=None,
+                    help="Write transcription metadata, segments, FTS, and job checkpoints to this SQLite database. "
+                         "When set, no TXT/JSON/section files are emitted unless --emit-files is also given.")
+    ap.add_argument("--emit-files", action="store_true",
+                    help="Also emit the legacy TXT/JSON/section files while writing the database.")
     ap.add_argument("--out-prefix", default=None,
                     help="Output prefix for transcription files (default: <input_stem>_whisper_<model>).")
     ap.add_argument(
@@ -2202,6 +2235,14 @@ def main() -> None:
     if args.postprocess_json and input_is_dir:
         die("--postprocess-json requires INPUT to be a single audio file (used as anchor).")
 
+    if args.database and (args.timestamps_only or args.condense_from_json or args.postprocess_json):
+        die("--database is supported for transcription mode only.")
+    if args.database and output_path is not None and not (input_is_dir and args.emit_files):
+        die(
+            "Do not provide positional OUTPUT with --database for a single input. "
+            "Directory mode accepts OUTPUT only with --emit-files."
+        )
+
     if args.postprocess_json:
         if int(args.section_minutes) <= 0:
             die("--postprocess-json requires --section-minutes > 0")
@@ -2265,17 +2306,110 @@ def main() -> None:
 
     whisper_model_cache: Dict[Tuple[str, str, str], Any] = {}
 
-    def run_transcription_for_input(single_input_path: str, out_prefix_override: Optional[str] = None) -> None:
+    def run_transcription_for_input(single_input_path: str, out_prefix_override: Optional[str] = None) -> bool:
         base = os.path.splitext(os.path.basename(single_input_path))[0]
         whisper_model = _resolve_whisper_model_name(args.whisper_model)
         out_prefix_local = out_prefix_override or args.out_prefix or f"{base}_whisper_{_safe_slug(whisper_model)}"
+        database_path = os.path.abspath(args.database) if args.database else None
+        database_options: Dict[str, Any] = {
+            "model": whisper_model,
+            "whisper_device": args.whisper_device,
+            "whisper_compute_type": args.whisper_compute_type,
+            "language": args.whisper_language,
+            "task": args.whisper_task,
+            "beam_size": args.whisper_beam_size,
+            "initial_prompt": args.whisper_initial_prompt,
+            "hotwords": args.whisper_hotwords,
+            "whisper_vad_filter": args.whisper_vad_filter,
+            "whisper_vad_threshold": args.whisper_vad_threshold,
+            "whisper_vad_min_silence_ms": args.whisper_vad_min_silence_ms,
+            "whisper_vad_speech_pad_ms": args.whisper_vad_speech_pad_ms,
+            "whisper_chunk_length": args.whisper_chunk_length,
+            "whisper_log_prob_threshold": args.whisper_log_prob_threshold,
+            "whisper_no_speech_threshold": args.whisper_no_speech_threshold,
+            "whisper_compression_ratio_threshold": args.whisper_compression_ratio_threshold,
+            "whisper_hallucination_silence_threshold": args.whisper_hallucination_silence_threshold,
+            "bandpass": args.bandpass,
+            "prevad": args.prevad,
+            "gap_cut": args.gap_cut,
+            "prepass_window": args.prepass_window,
+            "prepass_rms_db": args.prepass_rms_db,
+            "prepass_peak_db": args.prepass_peak_db,
+            "prepass_highpass": args.prepass_highpass,
+            "prepass_edge_keep": args.prepass_edge_keep,
+            "vad_threshold": args.vad_threshold,
+            "vad_min_speech": args.vad_min_speech,
+            "pad_pre": args.pad_pre,
+            "pad_post": args.pad_post,
+            "vad_block": args.vad_block,
+            "vad_backend": args.vad_backend,
+            "vad_device": args.device,
+            "webrtc_aggressiveness": args.webrtc_aggressiveness,
+            "webrtc_frame_ms": args.webrtc_frame_ms,
+            "webrtc_min_silence_ms": args.webrtc_min_silence_ms,
+            "batched": args.batched,
+            "batch_size": args.batch_size,
+        }
+        if database_path:
+            import transcript_db
+
+            conn = transcript_db.connect(database_path)
+            try:
+                if not transcript_db.begin_job(
+                    conn,
+                    single_input_path,
+                    model_name=whisper_model,
+                    options=database_options,
+                ):
+                    print(f"[db] skip (matching completed job): {single_input_path}", file=sys.stderr)
+                    return False
+                resume_checkpoint = transcript_db.get_checkpoint(conn, single_input_path)
+            finally:
+                transcript_db.close(conn)
+        else:
+            resume_checkpoint = None
+
         dur_s = ffprobe_duration_seconds(single_input_path)
         print(f"[info] input duration: {dur_s/3600:.2f} hours", file=sys.stderr)
+
+        def database_checkpoint(progress_seconds: float, segments_seen: int) -> None:
+            if not database_path:
+                return
+            import transcript_db
+
+            conn = transcript_db.connect(database_path)
+            try:
+                transcript_db.checkpoint(
+                    conn,
+                    single_input_path,
+                    stage="transcribing",
+                    progress_seconds=progress_seconds,
+                    segments_seen=segments_seen,
+                )
+            finally:
+                transcript_db.close(conn)
 
         vad_keep: Optional[List[Interval]] = None
         clip_timestamps: List[float] | str = "0"
         vad_filter = bool(args.whisper_vad_filter)
         extra_payload: Dict[str, Any] = {}
+        resumed_prevad = False
+        if args.prevad and resume_checkpoint and resume_checkpoint.get("stage") == "transcribing":
+            saved_state = resume_checkpoint.get("state") or {}
+            saved_keep = saved_state.get("vad_keep")
+            saved_clip_timestamps = saved_state.get("clip_timestamps")
+            if isinstance(saved_keep, list) and isinstance(saved_clip_timestamps, (list, str)):
+                try:
+                    vad_keep = [(float(start), float(end)) for start, end in saved_keep]
+                    clip_timestamps = saved_clip_timestamps
+                    vad_filter = False
+                    saved_extra_payload = saved_state.get("extra_payload")
+                    if isinstance(saved_extra_payload, dict):
+                        extra_payload.update(saved_extra_payload)
+                    resumed_prevad = True
+                    print("[db] resuming from the stored pre-VAD checkpoint", file=sys.stderr)
+                except (TypeError, ValueError):
+                    resumed_prevad = False
 
         # Optional bandpass pre-processing for Whisper only (does not affect VAD passes).
         whisper_input_path = single_input_path
@@ -2317,7 +2451,7 @@ def main() -> None:
                 "out_ch": 1,
             }
 
-        if args.prevad:
+        if args.prevad and not resumed_prevad:
             # Prepass dead-air removal (stitched) -> WebRTC VAD on prepassed audio -> map back to original timeline.
             if args.keep_temp:
                 workdir = tempfile.mkdtemp(prefix="transcribe_prevad_keep_")
@@ -2367,6 +2501,24 @@ def main() -> None:
             clip_timestamps = _intervals_to_clip_timestamps(vad_keep)
             vad_filter = False
 
+        if database_path:
+            import transcript_db
+
+            conn = transcript_db.connect(database_path)
+            try:
+                transcript_db.checkpoint(
+                    conn,
+                    single_input_path,
+                    stage="transcribing",
+                    state={
+                        "vad_keep": vad_keep,
+                        "clip_timestamps": clip_timestamps,
+                        "extra_payload": extra_payload,
+                    },
+                )
+            finally:
+                transcript_db.close(conn)
+
         whisper_transcribe_to_files(
             input_path=whisper_input_path,
             out_prefix=out_prefix_local,
@@ -2400,8 +2552,24 @@ def main() -> None:
             batch_size=int(args.batch_size),
             source_chunk_minutes=float(args.whisper_source_chunk_minutes),
             source_chunk_overlap_s=float(args.whisper_source_chunk_overlap_seconds),
+            database_path=database_path,
+            database_options=database_options,
+            emit_files=bool(args.emit_files or not database_path),
+            checkpoint_callback=database_checkpoint if database_path else None,
             model_cache=whisper_model_cache,
         )
+        return True
+
+    def mark_database_failure(single_input_path: str, error: BaseException) -> None:
+        if not args.database:
+            return
+        import transcript_db
+
+        conn = transcript_db.connect(os.path.abspath(args.database))
+        try:
+            transcript_db.fail_job(conn, single_input_path, str(error))
+        finally:
+            transcript_db.close(conn)
 
     # Directory batch transcription mode with resume/skip.
     if input_is_dir:
@@ -2409,13 +2577,14 @@ def main() -> None:
             die("Directory INPUT is supported only in transcription mode.")
         if args.out_prefix:
             die("Directory INPUT does not support --out-prefix. Use OUTPUT as the output directory.")
-        if output_path is None:
+        if output_path is None and (not args.database or args.emit_files):
             die("Directory INPUT requires OUTPUT to be an output directory.")
 
-        out_dir = os.path.abspath(output_path)
-        if os.path.exists(out_dir) and (not os.path.isdir(out_dir)):
-            die(f"OUTPUT exists and is not a directory: {out_dir}")
-        os.makedirs(out_dir, exist_ok=True)
+        out_dir = os.path.abspath(output_path) if output_path else None
+        if out_dir:
+            if os.path.exists(out_dir) and (not os.path.isdir(out_dir)):
+                die(f"OUTPUT exists and is not a directory: {out_dir}")
+            os.makedirs(out_dir, exist_ok=True)
 
         audio_files = _list_audio_files_in_dir(input_path)
         if not audio_files:
@@ -2428,14 +2597,20 @@ def main() -> None:
         failed = 0
         for idx, src in enumerate(audio_files, start=1):
             base = os.path.splitext(os.path.basename(src))[0]
-            out_prefix = _batch_out_prefix_for_source(src, out_dir, model_slug)
+            out_prefix = _batch_out_prefix_for_source(src, out_dir, model_slug) if out_dir else None
             # Backward compatibility with earlier directory-mode naming.
-            legacy_out_prefix = os.path.join(out_dir, f"{base}_whisper_{model_slug}")
-            if _transcription_outputs_complete(out_prefix, int(args.section_minutes)):
+            legacy_out_prefix = os.path.join(out_dir, f"{base}_whisper_{model_slug}") if out_dir else None
+            if not args.database and out_prefix and _transcription_outputs_complete(out_prefix, int(args.section_minutes)):
                 skipped += 1
                 print(f"[batch {idx}/{total}] skip (already done): {src}", file=sys.stderr)
                 continue
-            if out_prefix != legacy_out_prefix and _transcription_outputs_complete(legacy_out_prefix, int(args.section_minutes)):
+            if (
+                not args.database
+                and out_prefix
+                and out_prefix != legacy_out_prefix
+                and legacy_out_prefix
+                and _transcription_outputs_complete(legacy_out_prefix, int(args.section_minutes))
+            ):
                 skipped += 1
                 print(f"[batch {idx}/{total}] skip (already done, legacy prefix): {src}", file=sys.stderr)
                 continue
@@ -2453,17 +2628,21 @@ def main() -> None:
 
             print(f"[batch {idx}/{total}] transcribing: {src}", file=sys.stderr)
             try:
-                run_transcription_for_input(src, out_prefix_override=out_prefix)
-                done += 1
+                if run_transcription_for_input(src, out_prefix_override=out_prefix):
+                    done += 1
+                else:
+                    skipped += 1
             except KeyboardInterrupt:
                 raise
             except SystemExit as e:
                 failed += 1
                 # die() raises SystemExit; keep batch moving on bad/corrupt files.
                 detail = str(e).strip() or f"exit code {getattr(e, 'code', 1)}"
+                mark_database_failure(src, e)
                 print(f"[batch {idx}/{total}] failed: {src}: {detail}", file=sys.stderr)
             except Exception as e:
                 failed += 1
+                mark_database_failure(src, e)
                 print(f"[batch {idx}/{total}] failed: {src}: {e}", file=sys.stderr)
 
         print(f"[batch] done={done} skipped={skipped} failed={failed}", file=sys.stderr)
@@ -2477,8 +2656,12 @@ def main() -> None:
 
     # Default mode: if OUTPUT is omitted (and we're not in the explicit VAD/condense modes),
     # run Whisper transcription and write <out_prefix>.txt/.json.
-    if (output_path is None) and (not args.timestamps_only) and (not args.condense_from_json):
-        run_transcription_for_input(input_path)
+    if args.database or ((output_path is None) and (not args.timestamps_only) and (not args.condense_from_json)):
+        try:
+            run_transcription_for_input(input_path)
+        except BaseException as e:
+            mark_database_failure(input_path, e)
+            raise
         return
 
     if not input_is_file:

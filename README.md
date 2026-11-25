@@ -4,7 +4,7 @@ Single-command pipeline for long recordings:
 
 - Speech timestamps (VAD) as JSON
 - Optional condensed audio (stitch speech together)
-- Whisper transcription (via `faster-whisper`) to TXT + JSON + sectioned/timestamped TXT (default 30 min bins)
+- Whisper transcription (via `faster-whisper`) directly to SQLite, including normalized segments, metadata, FTS, and job checkpoints
 
 Recordings and generated outputs are intentionally ignored by git (see `.gitignore`).
 
@@ -35,19 +35,45 @@ Notes:
 
 ## Quick Start (Transcribe)
 
-Default behavior is transcription when you provide only an input:
+Database mode is the recommended transcription path. It emits no transcript
+sidecar files; the SQLite database is the durable output and resume record:
 
 ```bash
 . .venv/bin/activate
-./diarise Recording.mp3
+./diarise Recording.mp3 --database /media/lewis/1b/Clean\ Transcripts/transcripts.db
 ```
 
-This writes:
+For a directory, omit the positional output directory:
 
-- `Recording_whisper_large-v3.txt`
-- `Recording_whisper_large-v3.json`
-- `Recording_whisper_large-v3_sectioned.txt`
-- `Recording_whisper_large-v3_timestamped.txt`
+```bash
+./diarise /media/lewis/1b/Recordings --database /media/lewis/1b/Clean\ Transcripts/transcripts.db
+```
+
+The database stores the same transcript metadata and segment timestamps used by
+the player. `segments_fts` is maintained by SQLite triggers, and
+`transcript_jobs` records the source signature, options hash, current stage,
+progress, and completion state. Re-running the same command skips a completed
+job; a changed recording or transcription option is processed again.
+
+Legacy TXT/JSON/section files are opt-in:
+
+```bash
+./diarise Recording.mp3 --database transcripts.db --emit-files --out-prefix Recording_whisper_large-v3
+```
+
+For directory mode, provide the sidecar output directory before the options:
+
+```bash
+./diarise Recordings Transcripts --database transcripts.db --emit-files
+```
+
+Import existing diarise JSON files into a database without transcribing again:
+
+```bash
+./migrate_transcript_database.py Transcripts transcripts.db
+```
+
+Without `--database`, the existing file-output behavior remains available.
 
 Defaults:
 
@@ -146,7 +172,7 @@ duplicating segments. The original recording is not modified.
 
 Each completed source window is atomically checkpointed. If the process is
 interrupted, re-running the same command skips completed windows. Checkpoints
-are removed only after the final files are written successfully.
+are removed only after the final files and/or database transaction complete.
 
 ```bash
 ./diarise Recording.mp3 \

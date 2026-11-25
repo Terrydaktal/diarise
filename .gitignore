@@ -38,6 +38,9 @@ diarise_run.log
 *.vtt
 *.tsv
 *.txt
+*.db
+*.db-shm
+*.db-wal
 *.diarise-parts/
 
 # Misc
