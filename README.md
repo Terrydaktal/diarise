@@ -11,12 +11,12 @@ Recordings and generated outputs are intentionally ignored by git (see `.gitigno
 ## Requirements
 
 - `ffmpeg` + `ffprobe` in `PATH`
-- Python 3.10+ (tested with 3.12)
+- Python 3.12+
 
 Python packages (install into a venv):
 
 - `numpy`
-- `torch` + `torchaudio` (Silero VAD path)
+- `torch` + `torchaudio` 2.11 CUDA 12.8 (Silero VAD path)
 - `webrtcvad` (WebRTC VAD)
 - `faster-whisper` (Whisper via CTranslate2)
 - `nvidia-cublas-cu12` (recommended for CUDA; provides `libcublas.so.12`)
@@ -24,16 +24,14 @@ Python packages (install into a venv):
 ## Setup
 
 ```bash
-python3 -m venv .venv
-. .venv/bin/activate
-pip install -U pip
-pip install numpy torch torchaudio webrtcvad faster-whisper nvidia-cublas-cu12
+uv sync
 ```
 
 Notes:
 
 - `./diarise` is a small wrapper that runs `diarise.py` using `./.venv/bin/python` (or `./venv/bin/python`).
 - It also auto-adds `.../site-packages/nvidia/*/lib` to `LD_LIBRARY_PATH` so CTranslate2 can find CUDA libs like `libcublas.so.12`.
+- uv installs from the shared `/data/.cache/uv` cache using hard links. Hugging Face and Torch models use `${XDG_CACHE_HOME:-~/.cache}/huggingface` and `${XDG_CACHE_HOME:-~/.cache}/torch`; explicit `HF_HOME` and `TORCH_HOME` values take precedence.
 
 ## Quick Start (Transcribe)
 
@@ -46,14 +44,14 @@ Default behavior is transcription when you provide only an input:
 
 This writes:
 
-- `Recording_whisper_base.txt`
-- `Recording_whisper_base.json`
-- `Recording_whisper_base_sectioned.txt`
-- `Recording_whisper_base_timestamped.txt`
+- `Recording_whisper_large-v3.txt`
+- `Recording_whisper_large-v3.json`
+- `Recording_whisper_large-v3_sectioned.txt`
+- `Recording_whisper_large-v3_timestamped.txt`
 
 Defaults:
 
-- Whisper model: `--whisper-model base`
+- Whisper model: `--whisper-model large-v3`
 - Whisper device: `--whisper-device cuda` (does not fall back to CPU; pass `--whisper-device cpu` to force CPU)
 - Whisper language: `--whisper-language en`
 - Whisper compute type: `--whisper-compute-type float16` (CPU falls back to `int8`)
@@ -142,7 +140,7 @@ Notes:
 If you already have `*_whisper_*.json`, you can regenerate the sectioned + timestamped files without re-running Whisper:
 
 ```bash
-./diarise Recording.mp3 --postprocess-json Recording_whisper_base.json
+./diarise Recording.mp3 --postprocess-json Recording_whisper_large-v3.json
 ```
 
 ## VAD Timestamps Only (JSON)
@@ -181,7 +179,7 @@ Or render condensed audio from an existing VAD JSON:
 
 ## Repository Notes
 
-- `.hf_cache/` is used for HuggingFace downloads to avoid permission issues with `~/.cache`.
+- Hugging Face and Torch downloads use the global user caches rather than repository-local copies.
 - If CUDA is not usable on your machine, use `--whisper-device cpu`.
 - Timestamped/sectioned transcript anchoring uses the earliest available file timestamp from `stat` (Access/Modify/Change/Birth) on the original input audio file,
   and treats it as the end-of-recording timestamp (computes start time as `anchor - duration`).

@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+script_path="$(readlink -f -- "${BASH_SOURCE[0]}")"
+here="$(cd -- "$(dirname -- "${script_path}")" && pwd)"
+
+# Keep model downloads shared across projects while respecting explicit overrides.
+cache_home="${XDG_CACHE_HOME:-${HOME}/.cache}"
+export HF_HOME="${HF_HOME:-${cache_home}/huggingface}"
+export TORCH_HOME="${TORCH_HOME:-${cache_home}/torch}"
 
 # Prefer a local venv so users don't need to activate it.
 if [[ -x "${here}/.venv/bin/python" ]]; then
-  py="${here}/.venv/bin/python"
+	py="${here}/.venv/bin/python"
 elif [[ -x "${here}/venv/bin/python" ]]; then
-  py="${here}/venv/bin/python"
+	py="${here}/venv/bin/python"
 else
-  echo "ERROR: venv not found. Create one at ./.venv or ./venv." >&2
-  echo "Example:" >&2
-  echo "  python3 -m venv .venv && . .venv/bin/activate && pip install -U pip" >&2
-  echo "  pip install numpy torch torchaudio webrtcvad faster-whisper" >&2
-  exit 1
+	echo "ERROR: venv not found. Create one at ./.venv or ./venv." >&2
+	echo "Example:" >&2
+	echo "  UV_CACHE_DIR=/data/.cache/uv uv sync" >&2
+	exit 1
 fi
 
 # Some Python wheels (e.g. nvidia-cublas-cu12) ship CUDA shared libraries that
@@ -21,24 +26,24 @@ fi
 # loader path automatically so users don't have to export LD_LIBRARY_PATH.
 site_pkgs="$("${py}" -c 'import site; print(site.getsitepackages()[0])')"
 if [[ -d "${site_pkgs}/nvidia" ]]; then
-  # Typical layout: .../site-packages/nvidia/cublas/lib/libcublas.so.12
-  shopt -s nullglob
-  nvidia_lib_dirs=("${site_pkgs}"/nvidia/*/lib)
-  shopt -u nullglob
-  if (( ${#nvidia_lib_dirs[@]} > 0 )); then
-    joined=""
-    for d in "${nvidia_lib_dirs[@]}"; do
-      [[ -d "${d}" ]] || continue
-      if [[ -z "${joined}" ]]; then
-        joined="${d}"
-      else
-        joined="${joined}:${d}"
-      fi
-    done
-    if [[ -n "${joined}" ]]; then
-      export LD_LIBRARY_PATH="${joined}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-    fi
-  fi
+	# Typical layout: .../site-packages/nvidia/cublas/lib/libcublas.so.12
+	shopt -s nullglob
+	nvidia_lib_dirs=("${site_pkgs}"/nvidia/*/lib)
+	shopt -u nullglob
+	if ((${#nvidia_lib_dirs[@]} > 0)); then
+		joined=""
+		for d in "${nvidia_lib_dirs[@]}"; do
+			[[ -d "${d}" ]] || continue
+			if [[ -z "${joined}" ]]; then
+				joined="${d}"
+			else
+				joined="${joined}:${d}"
+			fi
+		done
+		if [[ -n "${joined}" ]]; then
+			export LD_LIBRARY_PATH="${joined}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+		fi
+	fi
 fi
 
 exec "${py}" "${here}/diarise.py" "$@"

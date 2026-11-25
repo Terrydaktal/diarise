@@ -29,11 +29,12 @@ def die(msg: str, code: int = 1) -> None:
     raise SystemExit(code)
 
 def configure_hf_cache() -> None:
-    # HuggingFace Hub defaults to ~/.cache/huggingface; in some environments this path can be
-    # non-writable (e.g. created by another user/root). Use a repo-local cache by default.
-    if "HF_HOME" not in os.environ:
-        repo_cache = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".hf_cache")
-        os.environ["HF_HOME"] = repo_cache
+    """Use the user's shared model caches unless explicitly overridden."""
+    cache_home = os.path.expanduser(
+        os.environ.get("XDG_CACHE_HOME", os.path.join("~", ".cache"))
+    )
+    os.environ.setdefault("HF_HOME", os.path.join(cache_home, "huggingface"))
+    os.environ.setdefault("TORCH_HOME", os.path.join(cache_home, "torch"))
 
 def _whisper_cpu_compute_type(compute_type: str) -> str:
     ct = (compute_type or "").lower()
@@ -698,8 +699,8 @@ def main() -> None:
     ap.add_argument("input", help="Input audio/video file (any format ffmpeg can read)")
     ap.add_argument(
         "--model",
-        default="base",
-        help="Whisper model size/name (default: base). Supports aliases: large -> large-v3, large-turbo -> large-v3-turbo",
+        default="large-v3",
+        help="Whisper model size/name (default: large-v3). Supports aliases: large -> large-v3, large-turbo -> large-v3-turbo",
     )
     ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"],
                     help="Device for inference (default: auto)")

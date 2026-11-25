@@ -41,9 +41,11 @@ diarise_run.log
 
 # Misc
 *.flac
+imgui.ini
 
-# Local model/cache
+# Local model/cache and experiment outputs
 .hf_cache/
+/.tmp/
 
 # UV / local Python env metadata
 .python-version

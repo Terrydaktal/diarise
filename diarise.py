@@ -189,11 +189,12 @@ def ensure_parent_dir(path: str) -> None:
         os.makedirs(d, exist_ok=True)
 
 def configure_hf_cache() -> None:
-    # HuggingFace Hub defaults to ~/.cache/huggingface; that can be non-writable on some setups.
-    # Use a repo-local cache by default.
-    if "HF_HOME" not in os.environ:
-        repo_cache = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".hf_cache")
-        os.environ["HF_HOME"] = repo_cache
+    """Use the user's shared model caches unless explicitly overridden."""
+    cache_home = os.path.expanduser(
+        os.environ.get("XDG_CACHE_HOME", os.path.join("~", ".cache"))
+    )
+    os.environ.setdefault("HF_HOME", os.path.join(cache_home, "huggingface"))
+    os.environ.setdefault("TORCH_HOME", os.path.join(cache_home, "torch"))
 
 def _parse_stat_time(s: str) -> datetime:
     # Example: "2026-02-06 21:06:36.909285246 +0000"
@@ -1681,6 +1682,7 @@ def guess_codec_from_ext(path: str) -> Tuple[Optional[str], List[str]]:
 # -----------------------------
 
 def main() -> None:
+    configure_hf_cache()
     which_or_die("ffmpeg")
     which_or_die("ffprobe")
 
@@ -1730,8 +1732,8 @@ def main() -> None:
                     help="Output prefix for transcription files (default: <input_stem>_whisper_<model>).")
     ap.add_argument(
         "--whisper-model",
-        default="base",
-        help="Whisper model size/name (default: base). Supports aliases: large -> large-v3, large-turbo -> large-v3-turbo",
+        default="large-v3",
+        help="Whisper model size/name (default: large-v3). Supports aliases: large -> large-v3, large-turbo -> large-v3-turbo",
     )
     ap.add_argument("--whisper-device", default="cuda", choices=["auto", "cpu", "cuda"],
                     help="Device for Whisper inference (default: cuda)")
