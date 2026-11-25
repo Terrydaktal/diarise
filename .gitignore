@@ -54,3 +54,5 @@ imgui.ini
 # UV / local Python env metadata
 .python-version
 uv.lock
+.app-version/
+*.program-metadata.json
