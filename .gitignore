@@ -44,12 +44,12 @@ diarise_run.log
 *.diarise-parts/
 
 # Misc
-*.flac
 imgui.ini
 
 # Local model/cache and experiment outputs
 .hf_cache/
 /.tmp/
+/benchmarks/asr_20261109/
 
 # UV / local Python env metadata
 .python-version
