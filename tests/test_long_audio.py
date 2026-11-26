@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import json
-import sys
 import tempfile
-import types
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -106,132 +104,6 @@ class TimestampWriterTests(unittest.TestCase):
             text = output.read_text(encoding="utf-8")
             self.assertIn("2026-01-02T00:01:00+00:00", text)
             self.assertNotIn("2026-01-02T01:01:00+00:00", text)
-
-
-class ChunkedTranscriptionTests(unittest.TestCase):
-    def test_restart_reuses_completed_source_windows(self) -> None:
-        state = {"window": None, "fail_window": 1}
-        first_extracts: list[int] = []
-        second_extracts: list[int] = []
-
-        class FakeModel:
-            def __init__(self, *args: object, **kwargs: object) -> None:
-                pass
-
-            def transcribe(self, path: str, **kwargs: object):
-                window = state["window"]
-                if window.index == state["fail_window"]:
-                    raise RuntimeError("simulated interruption")
-                midpoint = (window.core_start + window.core_end) / 2.0
-                local_midpoint = midpoint - window.extract_start
-                segment = types.SimpleNamespace(
-                    start=local_midpoint - 0.5,
-                    end=local_midpoint + 0.5,
-                    text=f" window {window.index}",
-                )
-                info = types.SimpleNamespace(
-                    language="en",
-                    language_probability=1.0,
-                    duration=window.extract_end - window.extract_start,
-                )
-                return iter([segment]), info
-
-        fake_faster_whisper = types.ModuleType("faster_whisper")
-        fake_faster_whisper.WhisperModel = FakeModel
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            source = Path(temp_dir) / "recording.mp3"
-            source.write_bytes(b"source")
-            out_prefix = str(Path(temp_dir) / "transcript")
-
-            def extract_first(input_path: str, out_path: str, window: object) -> None:
-                state["window"] = window
-                first_extracts.append(window.index)
-                Path(out_path).write_bytes(b"window")
-
-            common_patches = (
-                mock.patch.dict(sys.modules, {"faster_whisper": fake_faster_whisper}),
-                mock.patch.object(diarise, "ffprobe_duration_seconds", return_value=130.0),
-                mock.patch.object(
-                    diarise,
-                    "get_file_anchor_time",
-                    return_value=(datetime(2026, 1, 1, tzinfo=timezone.utc), "test"),
-                ),
-                mock.patch.object(
-                    diarise,
-                    "ffmpeg_tail_decodes_ok",
-                    return_value=(True, "ok"),
-                ),
-            )
-            with common_patches[0], common_patches[1], common_patches[2], common_patches[3], mock.patch.object(
-                diarise, "_extract_audio_window", side_effect=extract_first
-            ):
-                with self.assertRaisesRegex(RuntimeError, "simulated interruption"):
-                    diarise.whisper_transcribe_to_files(
-                        input_path=str(source),
-                        out_prefix=out_prefix,
-                        model_name="fake",
-                        device="cpu",
-                        compute_type="int8",
-                        language="en",
-                        task="transcribe",
-                        beam_size=1,
-                        log_every_s=0,
-                        vad_filter=True,
-                        clip_timestamps="0",
-                        section_minutes=0,
-                        source_chunk_minutes=1.0,
-                        source_chunk_overlap_s=5.0,
-                    )
-
-            self.assertEqual(first_extracts, [0, 1])
-            self.assertEqual(len(list(Path(temp_dir).glob("transcript.diarise-parts/*/part-*.json"))), 1)
-
-            state["fail_window"] = None
-
-            def extract_second(input_path: str, out_path: str, window: object) -> None:
-                state["window"] = window
-                second_extracts.append(window.index)
-                Path(out_path).write_bytes(b"window")
-
-            with mock.patch.dict(
-                sys.modules, {"faster_whisper": fake_faster_whisper}
-            ), mock.patch.object(
-                diarise, "ffprobe_duration_seconds", return_value=130.0
-            ), mock.patch.object(
-                diarise,
-                "get_file_anchor_time",
-                return_value=(datetime(2026, 1, 1, tzinfo=timezone.utc), "test"),
-            ), mock.patch.object(
-                diarise, "ffmpeg_tail_decodes_ok", return_value=(True, "ok")
-            ), mock.patch.object(
-                diarise, "_extract_audio_window", side_effect=extract_second
-            ):
-                diarise.whisper_transcribe_to_files(
-                    input_path=str(source),
-                    out_prefix=out_prefix,
-                    model_name="fake",
-                    device="cpu",
-                    compute_type="int8",
-                    language="en",
-                    task="transcribe",
-                    beam_size=1,
-                    log_every_s=0,
-                    vad_filter=True,
-                    clip_timestamps="0",
-                    section_minutes=0,
-                    source_chunk_minutes=1.0,
-                    source_chunk_overlap_s=5.0,
-                )
-
-            self.assertEqual(second_extracts, [1, 2])
-            payload = json.loads(Path(f"{out_prefix}.json").read_text(encoding="utf-8"))
-            self.assertEqual([segment["text"] for segment in payload["segments"]], [
-                " window 0",
-                " window 1",
-                " window 2",
-            ])
-            self.assertFalse(Path(f"{out_prefix}.diarise-parts").exists())
 
 
 if __name__ == "__main__":

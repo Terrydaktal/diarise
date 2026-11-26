@@ -224,8 +224,9 @@ def begin_job(
     *,
     model_name: str,
     options: Mapping[str, Any],
+    equivalent_completed_options: Optional[Mapping[str, Any]] = None,
 ) -> bool:
-    """Claim a transcription job; return False when the matching job is complete."""
+    """Claim a job, allowing equivalent options only for a completed result."""
     absolute_input = os.path.abspath(input_path)
     mtime_ns, size_bytes = file_signature(absolute_input)
     normalized_options = dict(options)
@@ -236,18 +237,21 @@ def begin_job(
     conn.execute("BEGIN IMMEDIATE")
     try:
         row = _job_row(conn, absolute_input)
-        same_job = bool(
+        same_source = bool(
             row is not None
             and row["source_mtime_ns"] == mtime_ns
             and row["source_size_bytes"] == size_bytes
-            and row["options_hash"] == option_digest
         )
-        if (
-            same_job
-            and row["status"] == "complete"
-        ):
-            conn.commit()
-            return False
+        same_job = same_source and row["options_hash"] == option_digest
+        if same_source and row["status"] == "complete":
+            equivalent_hash = None
+            if equivalent_completed_options is not None:
+                equivalent = dict(equivalent_completed_options)
+                equivalent.setdefault("model", model_name)
+                equivalent_hash = options_hash(equivalent)
+            if same_job or (equivalent_hash is not None and row["options_hash"] == equivalent_hash):
+                conn.commit()
+                return False
 
         resume_stage = row["stage"] if same_job and row["checkpoint_json"] else "preparing"
         resume_progress = row["progress_seconds"] if same_job else 0.0

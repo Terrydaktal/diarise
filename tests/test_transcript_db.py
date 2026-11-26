@@ -22,6 +22,37 @@ def _payload(source: Path, text: str) -> dict[str, object]:
 
 
 class TranscriptDatabaseTests(unittest.TestCase):
+    def test_only_completed_jobs_can_be_reused_across_inference_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "original.mp3"
+            source.write_bytes(b"fake audio")
+            conn = transcript_db.connect(str(Path(temp_dir) / "transcripts.db"))
+            original = {"model": "large-v3", "beam_size": 4}
+            remote = {**original, "server_backend": "faster-whisper"}
+            try:
+                self.assertTrue(transcript_db.begin_job(
+                    conn, str(source), model_name="large-v3", options=original,
+                ))
+                self.assertTrue(transcript_db.begin_job(
+                    conn, str(source), model_name="large-v3", options=remote,
+                    equivalent_completed_options=original,
+                ))
+                transcript_db.store_transcript(
+                    conn, _payload(source, "complete transcript"), source_path=str(source),
+                    options=remote,
+                )
+                self.assertFalse(transcript_db.begin_job(
+                    conn, str(source), model_name="large-v3", options=original,
+                    equivalent_completed_options=remote,
+                ))
+                changed = {**original, "beam_size": 5}
+                self.assertTrue(transcript_db.begin_job(
+                    conn, str(source), model_name="large-v3", options=changed,
+                    equivalent_completed_options={**changed, "server_backend": "faster-whisper"},
+                ))
+            finally:
+                transcript_db.close(conn)
+
     def test_failure_preserves_the_resumable_stage_and_state(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             source = Path(temp_dir) / "recording.mp3"

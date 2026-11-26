@@ -167,7 +167,7 @@ def bin_index(t: float, bin_s: float) -> int:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Section a Whisper JSON transcript into fixed time windows.")
-    ap.add_argument("--whisper-json", required=True, help="Input JSON from whisper_transcribe.py")
+    ap.add_argument("--whisper-json", required=True, help="Input Whisper JSON from diarise")
     ap.add_argument("--source-file", required=True, help="File whose filesystem time anchors the absolute timestamps")
     ap.add_argument("--bin-minutes", type=int, default=30, help="Section size in minutes (default: 30)")
     ap.add_argument("--out", required=True, help="Output sectioned transcript text file")

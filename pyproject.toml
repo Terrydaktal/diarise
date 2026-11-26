@@ -5,18 +5,16 @@ description = "Long-recording VAD, Whisper transcription, and resumable transcri
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "av==17.1.0",
-    "ctranslate2==4.8.0",
-    "faster-whisper==1.2.1",
-    "huggingface-hub==0.36.2",
     "numpy==2.4.6",
-    "nvidia-cublas-cu12==12.8.4.1",
-    "nvidia-cudnn-cu12==9.19.0.56",
-    "onnxruntime==1.27.0",
-    "tokenizers==0.22.2",
+    "setuptools<82",  # webrtcvad imports pkg_resources at runtime.
+    "webrtcvad==2.0.10",
+]
+
+[project.optional-dependencies]
+silero = [
+    "packaging==26.0",
     "torch==2.11.0",
     "torchaudio==2.11.0",
-    "webrtcvad==2.0.10",
 ]
 
 [tool.uv]

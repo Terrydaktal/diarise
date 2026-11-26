@@ -4,7 +4,7 @@ Single-command pipeline for long recordings:
 
 - Speech timestamps (VAD) as JSON
 - Optional condensed audio (stitch speech together)
-- Whisper transcription (via `faster-whisper`) directly to SQLite, including normalized segments, metadata, FTS, and job checkpoints
+- Server-backed transcription to SQLite, including normalized segments, metadata, FTS, and job checkpoints
 
 Recordings and generated outputs are intentionally ignored by git (see `.gitignore`).
 
@@ -13,30 +13,31 @@ Recordings and generated outputs are intentionally ignored by git (see `.gitigno
 - `ffmpeg` + `ffprobe` in `PATH`
 - Python 3.12+
 
-Python packages (install into a venv):
-
-- `numpy`
-- `torch` + `torchaudio` 2.11 CUDA 12.8 (Silero VAD path)
-- `webrtcvad` (WebRTC VAD)
-- `faster-whisper` (Whisper via CTranslate2)
-- `nvidia-cublas-cu12` (recommended for CUDA; provides `libcublas.so.12`)
-
 ## Setup
 
 ```bash
+# Server client, WebRTC VAD, and transcript/database tools
 uv sync
+
+# Add the local Silero VAD pipeline, including audio condensation
+uv sync --extra silero
 ```
+
+The base setup installs NumPy and WebRTC VAD. The optional `silero` extra
+adds PyTorch and Torchaudio 2.11 for CUDA 12.8. Transcription models and their
+runtime are installed on the transcription server, not in Diarise.
 
 Notes:
 
 - `./diarise` is a small wrapper that runs `diarise.py` using `./.venv/bin/python` (or `./venv/bin/python`).
-- It also auto-adds `.../site-packages/nvidia/*/lib` to `LD_LIBRARY_PATH` so CTranslate2 can find CUDA libs like `libcublas.so.12`.
-- uv installs from the shared `/data/.cache/uv` cache using hard links. Hugging Face and Torch models use `${XDG_CACHE_HOME:-~/.cache}/huggingface` and `${XDG_CACHE_HOME:-~/.cache}/torch`; explicit `HF_HOME` and `TORCH_HOME` values take precedence.
+- uv installs from the shared `/data/.cache/uv` cache using hard links. Optional Silero models use `${XDG_CACHE_HOME:-~/.cache}/torch` unless `TORCH_HOME` is set.
 
 ## Quick Start (Transcribe)
 
-Database mode is the recommended transcription path. It emits no transcript
-sidecar files; the SQLite database is the durable output and resume record:
+Database mode is the recommended transcription path. Start a compatible
+`transcription-server` on `127.0.0.1:5001` or point Diarise at another server
+with `--server URL`. Database mode emits no transcript sidecar files by default;
+SQLite is the durable output and resume record:
 
 ```bash
 . .venv/bin/activate
@@ -53,7 +54,10 @@ The database stores the same transcript metadata and segment timestamps used by
 the player. `segments_fts` is maintained by SQLite triggers, and
 `transcript_jobs` records the source signature, options hash, current stage,
 progress, and completion state. Re-running the same command skips a completed
-job; a changed recording or transcription option is processed again.
+job; a changed recording or transcription option is processed again. Older
+completed in-process faster-whisper jobs with matching settings are also
+reused. To reuse an unfinished server job's window checkpoints, keep the same
+server backend, model, and window settings.
 
 Legacy TXT/JSON/section files are opt-in:
 
@@ -78,9 +82,7 @@ Without `--database`, the existing file-output behavior remains available.
 Defaults:
 
 - Whisper model: `--whisper-model large-v3`
-- Whisper device: `--whisper-device cuda` (does not fall back to CPU; pass `--whisper-device cpu` to force CPU)
 - Whisper language: `--whisper-language en`
-- Whisper compute type: `--whisper-compute-type float16` (CPU falls back to `int8`)
 - faster-whisper internal VAD filter: enabled
 - Whisper VAD threshold: `--whisper-vad-threshold 0.5`
 - Whisper VAD min silence: `--whisper-vad-min-silence-ms 1000`
@@ -90,7 +92,7 @@ Defaults:
 - Source decode overlap: `--whisper-source-chunk-overlap-seconds 30`
 - Sectioned transcript bins: `--section-minutes 30` (set `0` to disable)
 
-Use a different model (e.g. `small`):
+Start the server with the desired model, then select it (e.g. `small`):
 
 ```bash
 ./diarise Recording.mp3 --whisper-model small
@@ -102,17 +104,44 @@ Use Whisper large turbo (faster-whisper name is `large-v3-turbo`; `large-turbo` 
 ./diarise Recording.mp3 --whisper-model large-turbo
 ```
 
-Force CPU:
-
-```bash
-./diarise Recording.mp3 --whisper-device cpu --whisper-compute-type int8
-```
-
 Disable sectioned output:
 
 ```bash
 ./diarise Recording.mp3 --section-minutes 0
 ```
+
+## Shared GPU Server Mode (`--server`)
+
+By default, `diarise` probes [`transcription-server`](https://github.com/Terrydaktal/transcription-server) at
+`http://127.0.0.1:5001`. Automatic mode requires a server that supports segment
+transcription and runs the requested faster-whisper model. If it is unavailable,
+transcription stops with a connection error. VAD-only, condensation, and
+transcript post-processing commands do not need a server.
+
+```bash
+# Use automatic server selection
+./diarise Recording.mp3 --database transcripts.db
+
+# Offload 100h+ recordings to a remote SSH AI GPU via port forwarding
+ssh -N -L 5002:127.0.0.1:5001 ai-box &
+./diarise /media/lewis/1b/Recordings --database transcripts.db --server http://127.0.0.1:5002
+
+# Use shorter windows when sharing the GPU with live dictation
+./diarise Recording.mp3 --database transcripts.db --whisper-source-chunk-minutes 5
+```
+
+- Long-file slicing, 30 s overlap deduplication, `--bandpass`/`--prevad`, and
+  SQLite job checkpoints stay in `diarise`. For long files, the client sends
+  one FLAC window at a time to `/transcribe_segments`.
+- Transcription defaults to **60-minute** source windows to preserve
+  archive boundaries. Live dictation jumps ahead of queued windows but must
+  wait for the current window to finish. Use
+  `--whisper-source-chunk-minutes 5` for shorter waits at the cost of different
+  segment boundaries and potentially lower batch throughput.
+- The server client automatically retries transient network failures.
+- An explicit server URL uses that server's loaded model and fails if the
+  server is unavailable. To set the default URL, use
+  `DIARISE_TRANSCRIPTION_SERVER=http://127.0.0.1:5002`.
 
 ## Bandpass Before Whisper (`--bandpass`)
 
@@ -166,7 +195,8 @@ Notes:
 ## Very Long Recordings
 
 Recordings longer than the source decode window are internally processed as
-overlapping one-hour windows. Segment timestamps are shifted back onto the
+overlapping windows (one hour by default).
+Segment timestamps are shifted back onto the
 original recording timeline, and midpoint ownership prevents overlap from
 duplicating segments. The original recording is not modified.
 
@@ -208,10 +238,13 @@ Notes:
 
 - `--timestamps-only` skips the dead-air prepass and audio rendering.
 - Output JSON contains `vad_keep` as `[[start,end], ...]` in seconds (original timeline).
+- The default Silero VAD requires the `silero` extra. The example uses WebRTC,
+  which is available in the base setup.
 
 ## Condensed Audio
 
-Condense with the older full pipeline (prepass + Silero VAD + render) by providing an output path:
+With the `silero` extra installed, condense using the full pipeline
+(prepass + Silero VAD + render) by providing an output path:
 
 ```bash
 ./diarise Recording.mp3 Recording_condensed.m4a --report-json Recording_report.json
@@ -225,6 +258,18 @@ Or render condensed audio from an existing VAD JSON:
 
 `--condense-from-json` preserves the input sample rate and channel count in the output.
 
+For recordings already condensed by the legacy `whisper_transcribe.py` tool,
+transcribe with the saved timeline report to restore original segment times:
+
+```bash
+./diarise Recording_prevad_condensed.flac --timeline-map Recording_prevad.json
+```
+
+Use `--anchor-file` if the original recording has moved, or `--diarise-report`
+to anchor timestamps from a report's `input` field. These options apply to
+single-file transcript exports. The JSON retains the condensed timestamps in
+`segments_condensed` and writes the original timeline to `segments`.
+
 ## Progress
 
 - `--timestamps-only` prints VAD progress in hours processed.
@@ -232,8 +277,7 @@ Or render condensed audio from an existing VAD JSON:
 
 ## Repository Notes
 
-- Hugging Face and Torch downloads use the global user caches rather than repository-local copies.
-- If CUDA is not usable on your machine, use `--whisper-device cpu`.
+- Configure the transcription device and compute type on the server.
 - Timestamped/sectioned transcript anchoring uses the earliest available file timestamp from `stat` (Access/Modify/Change/Birth) on the original input audio file,
   and treats it as the end-of-recording timestamp (computes start time as `anchor - duration`).
 - Anchor metadata is written into `*_whisper_*.json` as `anchor_file`, `anchor_time`, `anchor_time_src`, and `anchor_time_assumed=end_of_recording`.
