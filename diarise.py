@@ -1045,13 +1045,18 @@ def whisper_transcribe_to_files(
                     capture=True,
                 )
                 upload_path = temp_compressed
-            return server_client.transcribe_segments_remote(
+            segments, response = server_client.transcribe_segments_remote(
                 server_url,
                 upload_path,
                 remote_options,
                 timeout_s=float(server_timeout_s),
                 max_retries=int(server_retries),
             )
+            if info_map.get("managed") and (
+                response.model != model_name or response.backend != server_backend or response.device != "GPU"
+            ):
+                raise RuntimeError("Unexpected managed Whisper model or device. Window was not saved.")
+            return segments, response
         finally:
             if temp_compressed and os.path.exists(temp_compressed):
                 try:
@@ -2152,7 +2157,7 @@ def main() -> None:
                     help="Bound host RAM and HTTP payloads by decoding long source files in windows of this many minutes "
                          "(default: 60; use 5 to reduce live dictation waits on a shared server; 0 disables)")
     ap.add_argument("--server", default=os.environ.get("DIARISE_TRANSCRIPTION_SERVER", "").strip() or "auto",
-                    help="Required transcription service: URL or 'auto' (default: use http://127.0.0.1:5001 "
+                    help="Required transcription service: URL or 'auto' (default: use aimgr at http://127.0.0.1:18000 "
                          "for the requested Whisper model). Also reads DIARISE_TRANSCRIPTION_SERVER.")
     ap.add_argument("--server-timeout", type=float, default=300.0,
                     help="Per-window HTTP timeout in seconds when using --server (default: 300).")

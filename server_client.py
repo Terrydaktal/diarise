@@ -11,15 +11,21 @@ from types import SimpleNamespace
 from typing import Any, Mapping
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
-DEFAULT_SERVER_URL = "http://127.0.0.1:5001"
+DEFAULT_SERVER_URL = "http://127.0.0.1:18000"
 SEGMENTS_ENVELOPE_MIME = "application/vnd.assistant-transcription.envelope"
 RETRYABLE_HTTP_CODES = {429, 502, 503, 504}
 
 
+class ServerUnavailable(RuntimeError):
+    """The controller can resume from its checkpoints when admission reopens."""
+
+
 def normalize_server_url(raw_url: str) -> str:
     url = raw_url.strip().rstrip("/")
-    for suffix in ("/transcribe_segments", "/transcribe_raw", "/health"):
+    for suffix in ("/v1/transcription/segments", "/v1/transcription/raw", "/v1/transcription/capabilities",
+                   "/v1/health", "/transcribe_segments", "/transcribe_raw", "/health"):
         if url.endswith(suffix):
             url = url[: -len(suffix)].rstrip("/")
     if not url.startswith(("http://", "https://")):
@@ -28,8 +34,10 @@ def normalize_server_url(raw_url: str) -> str:
 
 
 def probe_server(base_url: str, timeout_s: float = 2.0) -> dict[str, Any] | None:
-    """Return /health payload if server is reachable and supports /transcribe_segments."""
-    url = f"{normalize_server_url(base_url)}/health"
+    """Probe configured capabilities without starting Whisper or querying Pi's model."""
+    base = normalize_server_url(base_url)
+    managed = urlsplit(base).port == 18000
+    url = base + ("/v1/transcription/capabilities" if managed else "/health")
     req = urllib.request.Request(url, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
@@ -40,8 +48,12 @@ def probe_server(base_url: str, timeout_s: float = 2.0) -> dict[str, Any] | None
         return None
     if not isinstance(payload, dict) or not payload.get("ok"):
         return None
+    if managed and payload.get("managed") is not True:
+        return None
     endpoints = payload.get("endpoints")
-    if not isinstance(endpoints, list) or "/transcribe_segments" not in endpoints:
+    if not isinstance(endpoints, list) or not any(
+        path in endpoints for path in ("/v1/transcription/segments", "/transcribe_segments")
+    ):
         return None
     return payload
 
@@ -64,9 +76,9 @@ def resolve_server_url(
     normalized = normalize_server_url(raw)
     health = probe_server(normalized, timeout_s=probe_timeout_s)
     if health is None:
-        raise RuntimeError(
+        raise ServerUnavailable(
             f"Transcription server at {normalized} is unreachable or does not support "
-            "/transcribe_segments. Start transcription-server, forward it via ssh -L, "
+            "segment transcription. Check aimgr and the shared SSH tunnel, "
             "or pass --server URL."
         )
     if auto and expected_whisper_model is not None and (
@@ -93,8 +105,9 @@ def transcribe_segments_remote(
     timeout_s: float = 300.0,
     max_retries: int = 4,
 ) -> tuple[list[SimpleNamespace], SimpleNamespace]:
-    """POST one audio window to /transcribe_segments with exponential retry on transient errors."""
-    endpoint = f"{normalize_server_url(base_url)}/transcribe_segments"
+    """POST one audio window with exponential retry on transient errors."""
+    base = normalize_server_url(base_url)
+    endpoint = base + ("/v1/transcription/segments" if urlsplit(base).port == 18000 else "/transcribe_segments")
     with open(audio_path, "rb") as f:
         audio_bytes = f.read()
     body = encode_envelope(options, audio_bytes)
@@ -107,6 +120,7 @@ def transcribe_segments_remote(
             data=body,
             headers={
                 "Content-Type": SEGMENTS_ENVELOPE_MIME,
+                "X-Aimgr-Client": "diarise",
                 "Content-Length": str(len(body)),
             },
             method="POST",
@@ -116,7 +130,7 @@ def transcribe_segments_remote(
                 raw = resp.read().decode("utf-8")
             payload = json.loads(raw)
             if not isinstance(payload, dict) or not isinstance(payload.get("segments"), list):
-                raise RuntimeError(f"Invalid /transcribe_segments response: {raw[:200]}")
+                raise RuntimeError(f"Invalid segment transcription response: {raw[:200]}")
             segments = [
                 SimpleNamespace(
                     start=float(seg.get("start", 0.0)),
@@ -145,13 +159,14 @@ def transcribe_segments_remote(
             if exc.code in RETRYABLE_HTTP_CODES and attempt + 1 < attempts:
                 last_error = exc
             else:
-                raise RuntimeError(
+                error = ServerUnavailable if exc.code in RETRYABLE_HTTP_CODES else RuntimeError
+                raise error(
                     f"Transcription server HTTP {exc.code} at {endpoint}: {err_body or exc.reason}"
                 ) from exc
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
             last_error = exc
             if attempt + 1 >= attempts:
-                raise RuntimeError(
+                raise ServerUnavailable(
                     f"Transcription server request failed after {attempts} attempts ({endpoint}): {exc}"
                 ) from exc
 

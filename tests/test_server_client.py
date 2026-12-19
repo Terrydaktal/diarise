@@ -126,12 +126,37 @@ class DiariseServerClientTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "In-process Whisper was removed"):
             server_client.resolve_server_url("local")
 
+    def test_default_discovers_aimgr_without_probing_chat_health(self) -> None:
+        with mock.patch.dict("os.environ", {"DIARISE_TRANSCRIPTION_SERVER": ""}), mock.patch(
+            "urllib.request.urlopen"
+        ) as fetch:
+            response = fetch.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = json.dumps({
+                "ok": True, "managed": True, "backend": "faster-whisper",
+                "model": "large-v3", "endpoints": ["/v1/transcription/segments"],
+            }).encode()
+            url, info = server_client.resolve_server_url("auto", expected_whisper_model="large-v3")
+            self.assertEqual(url, "http://127.0.0.1:18000")
+            self.assertEqual(fetch.call_args.args[0].full_url, url + "/v1/transcription/capabilities")
+            self.assertTrue(info["managed"])
+
+    def test_managed_segment_endpoint(self) -> None:
+        with mock.patch("builtins.open", mock.mock_open(read_data=b"audio")), mock.patch(
+            "server_client.urllib.request.urlopen", side_effect=OSError("offline")
+        ) as fetch:
+            with self.assertRaises((RuntimeError, OSError)):
+                server_client.transcribe_segments_remote(
+                    "http://127.0.0.1:18000/v1/transcription/segments", "sample", {}, max_retries=0
+                )
+            self.assertEqual(fetch.call_args.args[0].full_url, "http://127.0.0.1:18000/v1/transcription/segments")
+
     def test_auto_rejects_a_wrong_model_or_unavailable_service(self) -> None:
         with mock.patch.dict("os.environ", {"DIARISE_TRANSCRIPTION_SERVER": self.base_url}):
             with self.assertRaisesRegex(RuntimeError, "not faster-whisper medium"):
                 server_client.resolve_server_url("auto", expected_whisper_model="medium")
         with mock.patch("server_client.probe_server", return_value=None):
-            with self.assertRaisesRegex(RuntimeError, "Start transcription-server"):
+            with self.assertRaisesRegex(server_client.ServerUnavailable, "Check aimgr"):
                 server_client.resolve_server_url("auto", expected_whisper_model="large-v3")
 
     def test_cli_uses_server_with_archive_windows_by_default(self) -> None:

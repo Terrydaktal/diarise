@@ -34,8 +34,8 @@ Notes:
 
 ## Quick Start (Transcribe)
 
-Database mode is the recommended transcription path. Start a compatible
-`transcription-server` on `127.0.0.1:5001` or point Diarise at another server
+Database mode is the recommended transcription path. Use aimgr on
+`127.0.0.1:18000` or point Diarise at another compatible server
 with `--server URL`. Database mode emits no transcript sidecar files by default;
 SQLite is the durable output and resume record:
 
@@ -112,19 +112,24 @@ Disable sectioned output:
 
 ## Shared GPU Server Mode (`--server`)
 
-By default, `diarise` probes [`transcription-server`](https://github.com/Terrydaktal/transcription-server) at
-`http://127.0.0.1:5001`. Automatic mode requires a server that supports segment
-transcription and runs the requested faster-whisper model. If it is unavailable,
-transcription stops with a connection error. VAD-only, condensation, and
+Diarise uses the shared aimgr SSH tunnel at `http://127.0.0.1:18000`.
+It checks `/v1/transcription/capabilities` without starting a model. aimgr
+queues Whisper windows, parks an idle Qwen4 when necessary and admits image
+and text work when memory permits. A chat request waits for the running
+window to finish. Use shorter windows for interactive workloads.
+
+On the AI host the archive controller runs `aimgr_archive_worker.py` as
+`worker.py` beside its existing `common.py`, with the pinned Diarise client in
+`managed/`. It uses the same API locally and keeps the known-speech check,
+source identity and controller checkpoints. VAD-only, condensation, and
 transcript post-processing commands do not need a server.
 
 ```bash
 # Use automatic server selection
 ./diarise Recording.mp3 --database transcripts.db
 
-# Offload 100h+ recordings to a remote SSH AI GPU via port forwarding
-ssh -N -L 5002:127.0.0.1:5001 ai-box &
-./diarise /media/lewis/1b/Recordings --database transcripts.db --server http://127.0.0.1:5002
+# Process an archive through the same tunnel
+./diarise /media/lewis/1b/Recordings --database transcripts.db
 
 # Use shorter windows when sharing the GPU with live dictation
 ./diarise Recording.mp3 --database transcripts.db --whisper-source-chunk-minutes 5
@@ -132,7 +137,8 @@ ssh -N -L 5002:127.0.0.1:5001 ai-box &
 
 - Long-file slicing, 30 s overlap deduplication, `--bandpass`/`--prevad`, and
   SQLite job checkpoints stay in `diarise`. For long files, the client sends
-  one FLAC window at a time to `/transcribe_segments`.
+  one FLAC window at a time to `/v1/transcription/segments` through aimgr
+  or `/transcribe_segments` on a standalone server.
 - Transcription defaults to **60-minute** source windows to preserve
   archive boundaries. Live dictation jumps ahead of queued windows but must
   wait for the current window to finish. Use
@@ -141,7 +147,7 @@ ssh -N -L 5002:127.0.0.1:5001 ai-box &
 - The server client automatically retries transient network failures.
 - An explicit server URL uses that server's loaded model and fails if the
   server is unavailable. To set the default URL, use
-  `DIARISE_TRANSCRIPTION_SERVER=http://127.0.0.1:5002`.
+  `DIARISE_TRANSCRIPTION_SERVER=http://127.0.0.1:18000`.
 
 ## Bandpass Before Whisper (`--bandpass`)
 
